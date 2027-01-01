@@ -1013,7 +1013,7 @@
     // Phase 2: one-eval action plan for an element: actionability states, the click point, its own-frame hit
     // test and its box, replacing separate checkStates + clickPoint + hitTest round trips. `serial` keys the
     // planned element (weakly) so verifyHit can re-hit-test the same element after the pointer move.
-    async planPoint(element, states, position) {
+    async planPoint(element, states, position, scroll) {
       const none = { serial: 0, label: "", point: null, states: "notconnected", hit: null, rect: null }
       if (!element?.isConnected) return none
       const serial = (this.planSerial = (this.planSerial ?? 0) + 1)
@@ -1022,6 +1022,8 @@
       if (planned.size > 128) {
         for (const [key, ref] of planned) if (!ref.deref()) planned.delete(key)
       }
+      // Phase 2: optionally scroll into view in the same eval (the caller then skips its separate scroll round trip).
+      if (scroll) await this.scrollIntoView(element)
       const state = states?.length ? await this.checkStates(element, states) : "ok"
       const point = this.clickPoint(element, position ?? null)
       return {
