@@ -55,6 +55,7 @@ pub fn probe() -> Probe {
 /// What answers a relay's open `/version` at `endpoint`. A handover passes the endpoint `/shutdown` went to: resolving
 /// it again after the old relay deletes relay.json falls back to the default port, where another program may answer.
 pub fn probe_at(endpoint: &str) -> Probe {
+    browse_core::perf::inc_proxy_probe();
     match answer_at(endpoint, Duration::from_secs(5)) {
         Err(http::Error::Unreachable(_)) => Probe::Absent,
         Err(error) => Probe::Foreign(format!("{endpoint} didn't answer /version: {error}")),
@@ -78,6 +79,7 @@ pub fn blocked(probe: &Probe) -> Option<&str> {
 
 /// The running relay's /version, starting one when none is listening.
 pub fn ensure() -> anyhow::Result<Value> {
+    browse_core::perf::inc_proxy_ensure();
     let (endpoint, found) = probe_endpoint();
     match found {
         // A relay of the TypeScript browse can't serve this build: hand over to this one.
@@ -390,6 +392,9 @@ fn authorized(method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u
                 .map(str::to_owned)
                 .unwrap_or_else(|| String::from_utf8_lossy(&response.body).into_owned());
             bail!("relay answered {}: {}", response.status, message.trim());
+        }
+        if browse_core::perf::enabled() {
+            eprintln!("[browse perf] {}", browse_core::perf::snapshot().to_json());
         }
         return Ok(value);
     }

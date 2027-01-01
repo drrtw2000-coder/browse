@@ -794,6 +794,14 @@ tokio::task_local! {
     pub static CLIENT: Option<u32>;
 }
 
+/// Phase 0 perf line (env-gated): one cumulative-counter snapshot on stderr per completed call,
+/// parsed by the stress/perf harness (which turns successive snapshots into section deltas).
+fn perf_log(tool: &str, tab: Option<i64>, ms: u64) {
+    if browse_core::perf::enabled() {
+        eprintln!("[browse perf] tool={tool} tab={tab:?} ms={ms} counters={}", browse_core::perf::snapshot().to_json());
+    }
+}
+
 /// Runs one tool call. The tabs it uses (named in its arguments, or opened by it) count as busy until it ends, and
 /// their news comes back as warnings.
 pub async fn call_tool(relay: &Arc<Relay>, request: ToolCallRequest, client_pid: Option<u32>) -> Result<ToolOutput, (StatusCode, String)> {
@@ -975,8 +983,10 @@ pub async fn call_tool_as(relay: &Arc<Relay>, caller: Caller, request: ToolCallR
         Ok(CallOutcome::Early(output)) => {
             if let Some(reason) = stopped {
                 rlog!("tool.stopped", tool = name.clone(), tabId = tab, ms = ms, reason = Some(reason.clone()));
+                perf_log(&name, tab, ms);
                 return Ok(ToolOutput::error(reason));
             }
+            perf_log(&name, tab, ms);
             return Ok(output);
         }
         Ok(CallOutcome::Ran(Ok(output))) => output,
@@ -1044,6 +1054,7 @@ pub async fn call_tool_as(relay: &Arc<Relay>, caller: Caller, request: ToolCallR
         structure(&mut output);
     }
     add_warnings(&mut output, warnings);
+    perf_log(&name, tab, ms);
     Ok(output)
 }
 

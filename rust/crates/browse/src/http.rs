@@ -39,6 +39,7 @@ pub fn request(
         .next()
         .ok_or_else(|| Error::Unreachable(io::Error::other("no address")))?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(Error::Unreachable)?;
+    browse_core::perf::inc_proxy_tcp_connect();
     stream.set_read_timeout(timeout).map_err(Error::Io)?;
     stream.set_nodelay(true).ok();
     let body = body.unwrap_or_default();

@@ -454,6 +454,7 @@ impl RunHost {
                 Ok((op, payload, raw_bytes)) => {
                     if op == "sleep" {
                         let ms = payload["ms"].as_f64().unwrap_or(0.0).clamp(0.0, 24.0 * 3600.0 * 1000.0) as u64;
+                        browse_core::perf::inc_host_sleep(ms);
                         let cancel_id = payload["cancelId"].as_u64();
                         drop(payload);
                         match host.quota.try_acquire(0) {

@@ -260,6 +260,7 @@ pub async fn detect(page: &Arc<TabPage>, wait: Duration) -> Option<Outcome> {
     let mut current = detected.clone();
     let mut url = first.url.clone();
     while current.kind == "non-interactive" && started.elapsed() < wait {
+        browse_core::perf::inc_challenge_sleep();
         tokio::time::sleep(Duration::from_millis(1_000).min(wait.saturating_sub(started.elapsed()))).await;
         match probe(page).await {
             // Mid-navigation (the challenge often clears by navigating): still waiting.

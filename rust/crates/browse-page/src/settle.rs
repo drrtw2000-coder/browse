@@ -73,6 +73,7 @@ where
     let budget_end = Instant::now() + (left / 2).min(MAX_BUDGET);
     let mut last = None;
     for attempt in 1..=ATTEMPTS {
+        browse_core::perf::inc_settle_attempt();
         let remaining = budget_end.saturating_duration_since(Instant::now());
         let document = probe.document();
         let network = async { probe.network_quiet(QUIET, remaining, NetQuietDisarm::Never).await.map(|_| ()) };

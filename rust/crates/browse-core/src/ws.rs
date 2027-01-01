@@ -132,7 +132,10 @@ impl WsHandle {
             return Err(SendError::Closed);
         }
         self.cmd.try_send(msg).map_err(|err| match err {
-            mpsc::error::TrySendError::Full(_) => SendError::Full,
+            mpsc::error::TrySendError::Full(_) => {
+                crate::perf::inc_ws_out_full();
+                SendError::Full
+            }
             mpsc::error::TrySendError::Closed(_) => SendError::Closed,
         })
     }
@@ -403,12 +406,15 @@ async fn run_actor<S>(
                 }
             } => match io {
                 Io::Outbound(Some(outbound)) => {
-                    let msg = match outbound {
-                        Outbound::Text(text) => Message::Text(text.into()),
-                        Outbound::Ping => Message::Ping(Vec::new().into()),
+                    let (msg, bytes) = match outbound {
+                        Outbound::Text(text) => {
+                            let bytes = text.len();
+                            (Message::Text(text.into()), bytes)
+                        }
+                        Outbound::Ping => (Message::Ping(Vec::new().into()), 0),
                     };
                     match tokio::time::timeout(write_timeout, ws.send(msg)).await {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => crate::perf::inc_ws_out(bytes as u64),
                         Ok(Err(_)) => break CloseReason::WriteError,
                         Err(_) => break CloseReason::WriteTimeout,
                     }
@@ -417,13 +423,17 @@ async fn run_actor<S>(
                     break close_or_gone(&mut ws, &mut close_rx, write_timeout).await;
                 }
                 Io::Inbound(Some(Ok(msg @ (Message::Text(_) | Message::Pong(_))))) => {
+                    let bytes = match &msg {
+                        Message::Text(text) => text.len(),
+                        _ => 0,
+                    };
                     let item = match msg {
                         Message::Text(text) => Inbound::Text(text),
                         Message::Pong(_) => Inbound::Pong,
                         _ => unreachable!(),
                     };
                     match events.push(item) {
-                        Ok(()) => {}
+                        Ok(()) => crate::perf::inc_ws_in(bytes as u64),
                         Err(mpsc::error::TrySendError::Full(())) => break CloseReason::InboundOverflow,
                         Err(mpsc::error::TrySendError::Closed(())) => {
                             break close_or_gone(&mut ws, &mut close_rx, write_timeout).await;

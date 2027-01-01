@@ -36,6 +36,19 @@ export function findChrome(): string {
   throw new Error("no Chrome for Testing found: set BROWSE_PERF_CHROME")
 }
 
+/** Last `[browse perf]` cumulative snapshot in a blob of stderr/log text ({} until a perf-aware binary logs). */
+function lastPerf(text: string): Record<string, number> {
+  let found: Record<string, number> = {}
+  for (const line of text.split("\n")) {
+    const at = line.indexOf("[browse perf]")
+    if (at < 0) continue
+    const brace = line.indexOf("{", at)
+    if (brace < 0) continue
+    try { found = JSON.parse(line.slice(brace)) } catch {}
+  }
+  return found
+}
+
 export class Stack {
   readonly runDir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-perf-"))
   readonly home = path.join(this.runDir, "home")
@@ -56,6 +69,12 @@ export class Stack {
   bin = ""
   ext = ""
   chrome = ""
+  private bootEnv: NodeJS.ProcessEnv = {}
+  private mcpChild?: ChildProcess
+  private mcpId = 0
+  private mcpBuffer = ""
+  private mcpStderr = ""
+  private mcpPending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
 
   constructor() { this.bootFailure.catch(() => {}) }
 
@@ -113,6 +132,10 @@ export class Stack {
     // A caller's override would make the loops measure something else.
     delete env.OPENCODE_BROWSER_HUMAN_INPUT
     delete env.OPENCODE_BROWSER_AGENT_WINDOW
+    // Phase 0 counters on by default (set OPENCODE_BROWSER_PERF=0 to measure without them).
+    if (process.env.OPENCODE_BROWSER_PERF === "0") delete env.OPENCODE_BROWSER_PERF
+    else env.OPENCODE_BROWSER_PERF = "1"
+    this.bootEnv = env
     this.relayPid = this.spawnLogged(this.bin, ["serve"], "relay.log", env).pid ?? 0
     await this.until("relay", 15_000, async () => ((await fetch(`http://127.0.0.1:${this.port}/version`)).ok ? true : undefined))
     this.token = fs.readFileSync(path.join(this.home, "relay-token"), "utf8").trim()
@@ -161,6 +184,76 @@ export class Stack {
     }
   }
 
+  /** Relay cumulative perf counters (last `[browse perf]` line in the relay's captured stderr). */
+  perfCounters(): Record<string, number> {
+    const file = path.join(this.runDir, "relay.log")
+    return lastPerf(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "")
+  }
+
+  /** Proxy cumulative perf counters (last `[browse perf]` line on the stdio proxy's stderr). */
+  proxyPerfCounters(): Record<string, number> {
+    return lastPerf(this.mcpStderr)
+  }
+
+  private async ensureMcp(): Promise<void> {
+    if (this.mcpChild && this.mcpChild.exitCode === null) return
+    const child = spawn(this.bin, ["mcp"], { env: { ...this.bootEnv, OPENCODE_BROWSER_AUTOSTART: "0" }, stdio: ["pipe", "pipe", "pipe"], detached: true })
+    this.mcpChild = child
+    this.children.push(child)
+    child.stdout?.on("data", (chunk: Buffer) => {
+      this.mcpBuffer += chunk.toString()
+      let at = this.mcpBuffer.indexOf("\n")
+      while (at >= 0) {
+        const line = this.mcpBuffer.slice(0, at).trim()
+        this.mcpBuffer = this.mcpBuffer.slice(at + 1)
+        if (line) {
+          try {
+            const msg = JSON.parse(line)
+            const pending = this.mcpPending.get(msg.id)
+            if (pending) { this.mcpPending.delete(msg.id); pending.resolve(msg) }
+          } catch {}
+        }
+        at = this.mcpBuffer.indexOf("\n")
+      }
+    })
+    child.stderr?.on("data", (chunk: Buffer) => { this.mcpStderr = (this.mcpStderr + chunk.toString()).slice(-1_000_000) })
+    child.once("exit", () => {
+      for (const pending of this.mcpPending.values()) pending.reject(new Error("mcp proxy exited"))
+      this.mcpPending.clear()
+    })
+    await this.sendMcp("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "browse-perf", version: "0.0.0" } }, 15_000)
+  }
+
+  private sendMcp(method: string, params: Record<string, unknown>, timeoutMs = 60_000): Promise<any> {
+    const child = this.mcpChild
+    if (!child?.stdin) return Promise.reject(new Error("mcp proxy not started"))
+    const id = ++this.mcpId
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.mcpPending.delete(id); reject(new Error(`${method} timed out`)) }, timeoutMs)
+      this.mcpPending.set(id, {
+        resolve: (value: any) => { clearTimeout(timer); resolve(value) },
+        reject: (error: Error) => { clearTimeout(timer); reject(error) },
+      })
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
+    })
+  }
+
+  /** One tool call through the shipped stdio MCP proxy (JSON-RPC), never throws. */
+  async callViaStdio(name: string, args: Record<string, unknown> = {}, timeoutMs = 60_000): Promise<ToolResponse> {
+    const t0 = now()
+    try {
+      await this.ensureMcp()
+      const msg = await this.sendMcp("tools/call", { name, arguments: args }, timeoutMs)
+      const result = msg?.result ?? msg
+      const content = result?.content
+      const text = Array.isArray(content) ? content.filter((x: any) => x.type === "text").map((x: any) => x.text).join("\n") : JSON.stringify(result ?? "").slice(0, 2000)
+      return { ms: now() - t0, ok: !msg?.error && result?.isError !== true, data: result, text: msg?.error ? JSON.stringify(msg.error) : text }
+    } catch (error) {
+      const text = String(error)
+      return { ms: now() - t0, ok: false, timeout: /timed out/.test(text), data: null, text }
+    }
+  }
+
   async setHumanInput(on: boolean) {
     const res = await this.call("settings", { set: { humanInput: on ? "on" : "off" } })
     if (!res.ok) throw new Error(`settings humanInput: ${res.text.slice(0, 300)}`)
@@ -174,6 +267,7 @@ export class Stack {
 
   stop() { return (this.stopping ??= (async () => {
     this.booting = false
+    try { this.mcpChild?.stdin?.end() } catch {}
     const killable = () => this.children.filter((c) => !this.failedChildren.has(c) && typeof c.pid === "number")
     const alive = () => killable().filter((c) => c.exitCode === null && c.signalCode === null)
     for (const child of alive()) try { process.kill(-child.pid!, "SIGTERM") } catch {}

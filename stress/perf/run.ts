@@ -1,7 +1,9 @@
 // Browser performance benchmark for browse on an isolated stack (stack.ts) and a loopback fixture site (fixtures.ts).
 // Sections: core (navigate → snapshot → fill → click → snapshot, simple and complex, humanInput off), first (first
-// snapshot after navigate, plus a late-fetch content check), tabs (new-tab navigate), eval, and scale (N agents looping
-// at once for N = 1, 4, 16, 32: loops/s, loop p50/p95/p99, relay CPU, errors and timeouts).
+// snapshot after navigate, plus a late-fetch content check), tabs (new-tab navigate), eval, scale (N agents looping
+// at once for N = 1, 4, 16, 32: loops/s, loop p50/p95/p99, relay CPU, errors and timeouts), and the Phase 0 sections:
+// proxy (shipped stdio path), human (humanInput on), contention (cross-tab shape), snapshot (chars/items/counters),
+// waits (challenge/popup/chatty/slow-third-party). Default sections stay the original five; opt in explicitly.
 //
 //   bun stress/perf/run.ts [--sections core,first,tabs,eval,scale] [--n 5] [--scale 1,4,16,32] [--scale-ms 6000]
 //                          [--bin rust/target/release/browse] [--ext dist] [--chrome path] [--out dir]
@@ -15,10 +17,11 @@ import path from "node:path"
 import { parseArgs } from "node:util"
 import { findChrome, now, sleep, Stack } from "./stack.ts"
 
-const SECTIONS = ["core", "first", "tabs", "eval", "scale"] as const
+const SECTIONS = ["core", "first", "tabs", "eval", "scale", "proxy", "human", "contention", "snapshot", "waits"] as const
+const DEFAULT_SECTIONS = ["core", "first", "tabs", "eval", "scale"] as const
 const { values: args } = parseArgs({
   options: {
-    sections: { type: "string", default: SECTIONS.join(",") },
+    sections: { type: "string", default: DEFAULT_SECTIONS.join(",") },
     n: { type: "string", default: "5" },
     scale: { type: "string", default: "1,4,16,32" },
     "scale-ms": { type: "string", default: "6000" },
@@ -57,6 +60,19 @@ function median(xs: readonly number[]): number {
   return s.length ? round2(s.length % 2 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2) : Number.NaN
 }
 const refOf = (text: string, re: RegExp) => text.match(re)?.[1]
+
+/** Positive per-key differences between two cumulative `[browse perf]` snapshots. */
+function perfDelta(before: Record<string, number>, after: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const k of Object.keys(after)) {
+    const v = (after[k] ?? 0) - (before[k] ?? 0)
+    if (v > 0) out[k] = v
+  }
+  return out
+}
+function recordPerf(m: Metrics, prefix: string, delta: Record<string, number>) {
+  for (const [k, v] of Object.entries(delta)) m[`${prefix}.${k}`] = v
+}
 
 type Loop = { ms: number; steps: Record<string, number>; errors: number; timeouts: number; error?: string }
 
@@ -148,6 +164,143 @@ const sections: Record<(typeof SECTIONS)[number], (stack: Stack, m: Metrics) => 
     }
     await closeTab(stack, tab)
     m["eval.p50"] = median(times)
+  },
+  /** Shipped path: small eval calls through the stdio MCP proxy (ensure/token/connect counters included). */
+  async proxy(stack, m) {
+    const tab = await newTab(stack, stack.url("/perf/simple?proxy=1"))
+    await stack.callViaStdio("eval", { tab, expression: "1+1" }) // warm proxy initialize/ensure
+    const calls = Math.max(20, n * 20)
+    const beforeProxy = stack.proxyPerfCounters()
+    const beforeRelay = stack.perfCounters()
+    const times: number[] = []
+    let errors = 0
+    for (let i = 0; i < calls; i++) {
+      const res = await stack.callViaStdio("eval", { tab, expression: "1+1" })
+      if (res.ok) times.push(res.ms)
+      else errors++
+    }
+    m["proxy.eval.p50"] = median(times)
+    m["proxy.errors"] = errors
+    recordPerf(m, "proxy.counters", perfDelta(beforeProxy, stack.proxyPerfCounters()))
+    recordPerf(m, "proxy.relayCounters", perfDelta(beforeRelay, stack.perfCounters()))
+    await closeTab(stack, tab)
+  },
+  /** The shipped humanInput-on default: same loop as core, stealth pacing on. */
+  async human(stack, m) {
+    const tab = await newTab(stack, stack.url("/perf/simple?human=1"))
+    await stack.setHumanInput(true)
+    try {
+      await loopOnce(stack, tab, "simple", -1) // warm-up
+      const before = stack.perfCounters()
+      const loops: Loop[] = []
+      for (let i = 0; i < n; i++) loops.push(await loopOnce(stack, tab, "simple", i))
+      recordPerf(m, "human.counters", perfDelta(before, stack.perfCounters()))
+      const ok = loops.filter((l) => !l.error)
+      m["human.errors"] = loops.length - ok.length + loops.reduce((a, l) => a + l.errors + l.timeouts, 0)
+      m["human.loops.p50"] = median(ok.map((l) => l.ms))
+      for (const s of ["fill", "click"]) {
+        const vals = ok.map((l) => l.steps[s]).filter((v): v is number => typeof v === "number")
+        if (vals.length) m[`human.${s}.p50`] = median(vals)
+      }
+    } finally {
+      await stack.setHumanInput(false).catch(() => undefined)
+      await closeTab(stack, tab)
+    }
+  },
+  /** Cross-tab parallelism shape at N = 1, 4, 16 (n sequential loops per tab, tabs in parallel). */
+  async contention(stack, m) {
+    for (const N of [1, 4, 16]) {
+      const opened = await Promise.all(Array.from({ length: N }, (_, i) => newTab(stack, stack.url(`/perf/${i % 2 ? "complex" : "simple"}?contention=${N}-${i}`)).catch(() => undefined)))
+      const before = stack.perfCounters()
+      const t0 = now()
+      const per = await Promise.all(opened.map(async (tab, i) => {
+        const loops: Loop[] = []
+        if (tab === undefined) return loops
+        for (let k = 0; k < n; k++) loops.push(await loopOnce(stack, tab, i % 2 ? "complex" : "simple", k))
+        return loops
+      }))
+      const wall = now() - t0
+      recordPerf(m, `contention.${N}.counters`, perfDelta(before, stack.perfCounters()))
+      const loops = per.flat()
+      const ok = loops.filter((l) => !l.error).map((l) => l.ms)
+      m[`contention.${N}.loopsPerSec`] = round2(ok.length / (wall / 1000))
+      m[`contention.${N}.p50`] = median(ok)
+      m[`contention.${N}.errors`] = opened.filter((t) => t === undefined).length + loops.reduce((a, l) => a + l.errors + l.timeouts, 0)
+      await Promise.all(opened.map((tab) => (tab === undefined ? undefined : closeTab(stack, tab))))
+      log(`contention N=${N}: ${m[`contention.${N}.loopsPerSec`]} loops/s, p50 ${m[`contention.${N}.p50`]} ms, errors ${m[`contention.${N}.errors`]}`)
+      await sleep(200)
+    }
+  },
+  /** Snapshot cost and output size per page shape (chars/items are the token-economics signal). */
+  async snapshot(stack, m) {
+    for (const pg of ["simple", "complex", "dense", "iframe-heavy"]) {
+      const tab = await newTab(stack, stack.url(`/perf/${pg}`))
+      await stack.call("snapshot", { tab }) // warm helpers/world
+      const before = stack.perfCounters()
+      const times: number[] = []
+      let chars = 0, items = 0
+      for (let i = 0; i < n; i++) {
+        const snap = await stack.call("snapshot", { tab })
+        if (!snap.ok) throw new Error(`snapshot ${pg}: ${snap.text.slice(0, 200)}`)
+        times.push(snap.ms)
+        chars = snap.text.length
+        items = (snap.text.match(/\[ref=/g) ?? []).length
+      }
+      recordPerf(m, `snapshot.${pg}.counters`, perfDelta(before, stack.perfCounters()))
+      m[`snapshot.${pg}.p50`] = median(times)
+      m[`snapshot.${pg}.chars`] = chars
+      m[`snapshot.${pg}.items`] = items
+      await closeTab(stack, tab)
+    }
+  },
+  /** Wait shapes: self-clearing challenge, popup tab appearing, mutation-stream settle, slow third-party load. */
+  async waits(stack, m) {
+    const tabOf = (res: any): number | undefined => {
+      const v = res.data?.structuredContent?.tab
+      if (typeof v === "number") return v
+      const found = String(res.text ?? "").match(/"tab":\s*(\d+)/)
+      return found ? Number(found[1]) : undefined
+    }
+    const chBefore = stack.perfCounters()
+    const ch0 = now()
+    const ch = await stack.call("navigate", { url: stack.url("/perf/challenge") })
+    m["waits.challenge.ms"] = Math.round(now() - ch0)
+    m["waits.challenge.ok"] = ch.ok ? 1 : 0
+    recordPerf(m, "waits.challenge.counters", perfDelta(chBefore, stack.perfCounters()))
+    const chTab = tabOf(ch)
+    if (chTab !== undefined) await closeTab(stack, chTab)
+
+    const tab = await newTab(stack, stack.url("/perf/popup"))
+    const popBefore = stack.perfCounters()
+    const click = await stack.call("click", { tab, selector: "#open" })
+    if (!click.ok) throw new Error(`waits popup click: ${click.text.slice(0, 200)}`)
+    m["waits.popup.ms"] = click.ms
+    recordPerf(m, "waits.popup.counters", perfDelta(popBefore, stack.perfCounters()))
+    const openedTabs = click.data?.structuredContent?.newTabs
+    const popupIds: number[] = Array.isArray(openedTabs)
+      ? openedTabs.map((t: any) => (typeof t === "number" ? t : t?.tab)).filter((v: any): v is number => typeof v === "number")
+      : [...click.text.matchAll(/"tab":\s*(\d+)/g)].map((x) => Number(x[1]))
+    for (const id of popupIds) if (id !== tab) await closeTab(stack, id)
+    await closeTab(stack, tab)
+
+    const chatTab = await newTab(stack, stack.url("/perf/chatty"))
+    const chatBefore = stack.perfCounters()
+    const times: number[] = []
+    for (let i = 0; i < n; i++) {
+      const snap = await stack.call("snapshot", { tab: chatTab })
+      if (!snap.ok) throw new Error(`waits chatty snapshot: ${snap.text.slice(0, 200)}`)
+      times.push(snap.ms)
+    }
+    m["waits.chatty.p50"] = median(times)
+    recordPerf(m, "waits.chatty.counters", perfDelta(chatBefore, stack.perfCounters()))
+    await closeTab(stack, chatTab)
+
+    const slowBefore = stack.perfCounters()
+    const slow = await newTab(stack, stack.url("/perf/slow"))
+    const probe = await stack.call("eval", { tab: slow, expression: "window.__slow === true" })
+    m["waits.slow.ok"] = probe.ok && /true/.test(probe.text) ? 1 : 0
+    recordPerf(m, "waits.slow.counters", perfDelta(slowBefore, stack.perfCounters()))
+    await closeTab(stack, slow)
   },
   /** N agents (one tab each) loop for --scale-ms at once; N = 1, 4, 16, 32 by default. */
   async scale(stack, m) {

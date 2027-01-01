@@ -7,6 +7,7 @@ pub mod driver;
 pub mod features_gen;
 pub mod files;
 pub mod image;
+pub mod perf;
 pub mod protocol_gen;
 pub mod rand;
 pub mod sys;

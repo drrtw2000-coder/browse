@@ -31,6 +31,7 @@ pub fn endpoint() -> String {
 
 /// This install's relay token, created on first use.
 pub fn token() -> Option<String> {
+    browse_core::perf::inc_proxy_token_load();
     browse_relay::secrets::relay_token(&paths()).ok()
 }
 

@@ -245,7 +245,10 @@ async fn describe_aftermath(
         while Instant::now() < until {
             match popups_of(ctx, page.tab()).await {
                 Ok(tabs) if tabs.iter().filter(|t| !before.tabs.contains(&t.tab)).count() >= popups => break,
-                Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Ok(_) => {
+                    browse_core::perf::inc_popup_sleep();
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
                 Err(_) => break,
             }
         }

@@ -527,18 +527,28 @@ impl TabPage {
     where
         F: FnMut(&TabPage) -> bool,
     {
+        browse_core::perf::inc_wait_call();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut rx = self.subscribe();
+        let mut first = true;
         loop {
             if check(self) {
+                if first {
+                    browse_core::perf::inc_wait_immediate();
+                }
                 return true;
             }
+            first = false;
             let now = tokio::time::Instant::now();
             if now >= deadline {
+                browse_core::perf::inc_wait_timeout();
                 return false;
             }
             let wait = poll.min(deadline - now);
-            let _ = tokio::time::timeout(wait, rx.changed()).await;
+            match tokio::time::timeout(wait, rx.changed()).await {
+                Ok(_) => browse_core::perf::inc_wait_event_wake(),
+                Err(_) => browse_core::perf::inc_wait_poll_wake(),
+            }
         }
     }
 
@@ -592,6 +602,7 @@ impl TabPage {
             .ok_or_else(|| anyhow::Error::new(FrameUnavailable("The frame is gone (it navigated away or was removed).")))?;
         let realm = Realm { frame: FrameId::from(frame), world: World::Isolated };
         let attachment = self.shared.driver.attachment();
+        browse_core::perf::inc_helper_install();
         let eval_res = tokio::time::timeout(
             Duration::from_secs(10),
             self.guard_dialog(self.driver.evaluate(
@@ -662,6 +673,7 @@ impl TabPage {
             return Ok(helpers);
         }
         let seq = self.frame_seq(frame);
+        browse_core::perf::inc_injected_install();
         let result = self
             .guard_dialog(self.driver.call(
                 &Receiver::Ref(helpers.clone()),
@@ -707,6 +719,7 @@ impl TabPage {
             } else {
                 self.helpers(frame).await?
             };
+            browse_core::perf::inc_page_eval(attempt > 1);
             let result = self
                 .guard_dialog(self.driver.call(
                     &Receiver::Ref(helpers.clone()),
@@ -792,6 +805,7 @@ impl TabPage {
                 }
             }
             let (encoded_args, declaration) = encode_call(method, &args);
+            browse_core::perf::inc_page_eval(attempt > 1);
             let result = self
                 .guard_dialog(self.driver.call(
                     &Receiver::Ref(helpers.clone()),
@@ -850,6 +864,7 @@ impl TabPage {
             return Err(anyhow::Error::new(StaleContext));
         }
         let (encoded_args, declaration) = encode_call(method, &args);
+        browse_core::perf::inc_page_eval(false);
         let result = self
             .guard_dialog(self.driver.call(
                 &Receiver::Ref(helpers.clone()),
