@@ -120,7 +120,7 @@ pub async fn after(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, opti
         .await;
         let (started, committed) = started_navigation(&page.events_since(seq));
         if started && !committed {
-            page.wait_until(options.navigation_timeout.saturating_sub(started_at.elapsed()), Duration::from_millis(100), |page| {
+            page.wait_until(options.navigation_timeout.saturating_sub(started_at.elapsed()), Duration::from_millis(250), |page| {
                 started_navigation(&page.events_since(seq)).1 || page.dialog().is_some()
             })
             .await;
@@ -146,7 +146,7 @@ pub async fn after(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, opti
                     crate::navigation::wait_lifecycle(page, browse_core::LoadState::DomContentLoaded, None, wait_started + dcl_timeout).await
                 }
             } else {
-                page.wait_until(dcl_timeout, Duration::from_millis(100), |page| {
+                page.wait_until(dcl_timeout, Duration::from_millis(250), |page| {
                     page.lifecycle_has(&page.main_frame(), browse_core::LoadState::DomContentLoaded) || page.dialog().is_some()
                 })
                 .await

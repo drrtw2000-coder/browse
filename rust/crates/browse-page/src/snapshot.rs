@@ -539,52 +539,74 @@ async fn capture_frames<'a>(
     depth: usize,
 ) -> HashMap<usize, FrameNode> {
     let mut frames = HashMap::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let Some(selector) = entry.selector.as_ref().filter(|_| entry.iframe) else { continue };
-        if depth > MAX_FRAME_DEPTH {
+    let eligible: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.iframe && entry.selector.is_some())
+        .map(|(index, _)| index)
+        .collect();
+    if eligible.is_empty() {
+        return frames;
+    }
+    if depth > MAX_FRAME_DEPTH {
+        for index in eligible {
             frames.insert(index, FrameNode::note(format!("content not captured (frames nested deeper than {MAX_FRAME_DEPTH})")));
-            continue;
         }
-        if budget.frames == 0 {
-            budget.skipped_budget += 1;
-            continue;
-        }
-        if budget.items <= 0 {
-            budget.skipped_items += 1;
-            continue;
-        }
-        let remaining = ms_left(deadline);
-        if remaining == 0 {
-            budget.skipped_deadline += 1;
-            continue;
-        }
-        let ahead = entries[index..].iter().filter(|e| e.iframe && e.selector.is_some()).count();
-        let timeout = frame_timeout(remaining, budget.frames.min(ahead));
-        let frame_deadline = deadline.min(Instant::now() + Duration::from_millis(timeout));
-        budget.frames -= 1;
-        let child = with_deadline(frame_deadline, async {
+        return frames;
+    }
+    if budget.frames == 0 {
+        budget.skipped_budget += eligible.len();
+        return frames;
+    }
+    if budget.items <= 0 {
+        budget.skipped_items += eligible.len();
+        return frames;
+    }
+    if ms_left(deadline) == 0 {
+        budget.skipped_deadline += eligible.len();
+        return frames;
+    }
+    let attempts = budget.frames.min(eligible.len());
+    budget.frames -= attempts;
+    budget.skipped_budget += eligible.len() - attempts;
+    // Phase 3: capture sibling iframes in parallel under the shared snapshot deadline (sequential before,
+    // each with a sliced frame_timeout). Results are consumed in document order below, so the item/frame
+    // budget accounting and truncation notes stay deterministic; nested frames still recurse in order.
+    let jobs = eligible[..attempts].iter().map(|&index| async move {
+        let entry = &entries[index];
+        let selector = entry.selector.as_ref().expect("eligible entries have selectors");
+        let found = with_deadline(deadline, async {
             let found = page.call_element_result(frame, "first", vec![v(selector)], selector.contains(" >> ")).await?;
             match found {
-                ElementOr::Element(element) => page.content_frame(&element, Duration::from_millis(timeout)).await,
+                ElementOr::Element(element) => page.content_frame(&element, Duration::from_millis(ms_left(deadline))).await,
                 ElementOr::Status(_) => bail!("gone"),
             }
         })
         .await;
-        let Ok(child) = child else {
-            frames.insert(index, FrameNode::note("content not captured (the iframe is gone or has no frame attached)".into()));
-            continue;
-        };
+        let Ok(child) = found else { return (index, None) };
         let generation = page.frame(&child).map(|f| f.generation).unwrap_or(0);
         let child_settings = settings.child(entry.depth);
-        let captured = with_deadline(frame_deadline, async {
+        let captured = with_deadline(deadline, async {
             let value = page.call_value(&child, "capture", vec![v(child_settings.to_json())], false).await?;
             serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"))
         })
         .await;
+        (index, Some((child, generation, child_settings, captured)))
+    });
+    let results = futures_util::future::join_all(jobs).await;
+    for (index, outcome) in results {
+        let Some((child, generation, child_settings, captured)) = outcome else {
+            frames.insert(index, FrameNode::note("content not captured (the iframe is gone or has no frame attached)".into()));
+            continue;
+        };
+        if budget.items <= 0 {
+            budget.skipped_items += 1;
+            continue;
+        }
         match captured {
             Ok(capture) => {
                 budget.items = (budget.items - capture.entries.len() as i64).max(0);
-                let children = Box::pin(capture_frames(page, &child, &capture.entries, &child_settings, frame_deadline, budget, depth + 1)).await;
+                let children = Box::pin(capture_frames(page, &child, &capture.entries, &child_settings, deadline, budget, depth + 1)).await;
                 frames.insert(index, FrameNode { frame: Some(child), capture, children, note: None, generation });
             }
             Err(error) => {
@@ -1229,9 +1251,40 @@ fn cap_aria(text: String) -> String {
     if total <= MAX_ARIA_CHARS {
         return text;
     }
-    let cut: String = text.chars().take(MAX_ARIA_CHARS).collect();
-    let cut = cut.rsplit_once('\n').map(|(head, _)| head.to_string()).unwrap_or(cut);
-    format!("{cut}\n- ... truncated: the aria snapshot is {total} characters; narrow it with within, depth or find, or use the compact snapshot")
+    // Phase 4a: structural truncation replaces the blind tail cut. Lines are dropped lowest-priority
+    // first (text/generic before landmarks/headings before interactive controls; deeper lines before
+    // shallower ones), so what survives the cap is what an agent can act on, wherever it sat.
+    fn priority(line: &str) -> (u8, usize) {
+        let trimmed = line.trim_start();
+        let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        let role = body.split(|c: char| c == ' ' || c == ':' || c == '[').next().unwrap_or("");
+        let score = match role {
+            "button" | "link" | "textbox" | "searchbox" | "checkbox" | "radio" | "switch" | "combobox" | "listbox" | "option" | "slider" | "spinbutton" | "tab" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "treeitem" => 2,
+            "heading" | "img" | "navigation" | "main" | "banner" | "contentinfo" | "form" | "search" | "region" | "table" | "list" | "dialog" | "alert" => 1,
+            _ => 0,
+        };
+        (score, line.len() - trimmed.len())
+    }
+    let note = format!("\n- ... truncated: the aria snapshot is {total} characters; narrow it with within, depth or find, or use the compact snapshot");
+    let budget = MAX_ARIA_CHARS.saturating_sub(note.chars().count() + 1) as i64;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by_key(|&i| {
+        let (score, depth) = priority(lines[i]);
+        (score, std::cmp::Reverse(depth), std::cmp::Reverse(lines[i].chars().count()))
+    });
+    let mut dropped = vec![false; lines.len()];
+    // Kept length as lines joined by single newlines: sum(len + 1) - 1 over the survivors.
+    let mut kept: i64 = lines.iter().map(|line| line.chars().count() as i64 + 1).sum::<i64>() - 1;
+    for &i in &order {
+        if kept <= budget {
+            break;
+        }
+        dropped[i] = true;
+        kept -= lines[i].chars().count() as i64 + 1;
+    }
+    let cut: Vec<&str> = lines.iter().enumerate().filter(|(i, _)| !dropped[*i]).map(|(_, line)| *line).collect();
+    format!("{}{note}", cut.join("\n"))
 }
 
 #[derive(Default)]
@@ -1571,6 +1624,18 @@ mod tests {
         let long = "- text: x\n".repeat(20_000);
         let capped = cap_aria(long);
         assert!(capped.chars().count() < MAX_ARIA_CHARS + 200);
+        assert!(capped.ends_with("or use the compact snapshot"));
+    }
+
+    #[test]
+    fn aria_truncation_drops_text_before_interactive_controls() {
+        // Fill past the cap with text lines after interactive ones: the controls must survive.
+        let mut text = String::from("- button \"Save\"\n- link \"Help\"\n");
+        text.push_str(&"- text: filler\n".repeat(20_000));
+        let capped = cap_aria(text);
+        assert!(capped.chars().count() <= MAX_ARIA_CHARS + 200, "cap holds: {}", capped.chars().count());
+        assert!(capped.contains("button \"Save\""), "interactive lines survive truncation");
+        assert!(capped.contains("link \"Help\""), "interactive lines survive truncation");
         assert!(capped.ends_with("or use the compact snapshot"));
     }
 
