@@ -291,8 +291,25 @@ export class Stack {
     const deadline = now() + 5_000
     while (now() < deadline && alive().length) await sleep(50)
     for (const child of killable()) this.killTree(child.pid!, true)
+    // taskkill/process.kill signal delivery is not process exit: give force-killed children a moment to
+    // actually die (releasing their file locks) before removing the run dir.
+    const forceDeadline = now() + 2_000
+    while (now() < forceDeadline && alive().length) await sleep(50)
     await this.fixtures?.close().catch(() => undefined)
-    if (!process.env.BROWSE_PERF_KEEP_RUN) fs.rmSync(this.runDir, { recursive: true, force: true })
+    if (!process.env.BROWSE_PERF_KEEP_RUN) {
+      // Windows can keep profile files locked briefly after the tree dies (intermittent EBUSY at rmSync):
+      // retry through the release instead of failing the whole run at teardown.
+      let removed = false
+      for (let attempt = 0; attempt < 20 && !removed; attempt++) {
+        try {
+          fs.rmSync(this.runDir, { recursive: true, force: true })
+          removed = true
+        } catch {
+          await sleep(100)
+        }
+      }
+      if (!removed) fs.rmSync(this.runDir, { recursive: true, force: true })
+    }
     Stack.active.delete(this)
   })()) }
 }

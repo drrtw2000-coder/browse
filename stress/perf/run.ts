@@ -117,8 +117,12 @@ const sections: Record<(typeof SECTIONS)[number], (stack: Stack, m: Metrics) => 
     for (const pg of ["simple", "complex"]) {
       const tab = await newTab(stack, stack.url(`/perf/${pg}`))
       await loopOnce(stack, tab, pg, -1) // warm-up
+      const before = stack.perfCounters()
       const loops: Loop[] = []
       for (let i = 0; i < n; i++) loops.push(await loopOnce(stack, tab, pg, i))
+      const delta = perfDelta(before, stack.perfCounters())
+      recordPerf(m, `core.${pg}.counters`, delta)
+      if (typeof delta.page_evals === "number") m[`core.${pg}.evalsPerLoop`] = delta.page_evals / loops.length
       await closeTab(stack, tab)
       const failed = loops.find((l) => l.error)
       if (failed) throw new Error(`core ${pg}: ${failed.error}`)
