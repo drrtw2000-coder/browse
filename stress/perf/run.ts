@@ -74,15 +74,20 @@ function recordPerf(m: Metrics, prefix: string, delta: Record<string, number>) {
   for (const [k, v] of Object.entries(delta)) m[`${prefix}.${k}`] = v
 }
 
-type Loop = { ms: number; steps: Record<string, number>; errors: number; timeouts: number; error?: string }
+type Loop = { ms: number; steps: Record<string, number>; evals: Record<string, number>; errors: number; timeouts: number; error?: string }
 
 /** One agent step sequence: navigate → snapshot → fill → click → snapshot. Stops at the first failed step. */
 async function loopOnce(stack: Stack, tab: number, pg: string, i: number, session = "perf"): Promise<Loop> {
-  const loop: Loop = { ms: 0, steps: {}, errors: 0, timeouts: 0 }
+  const loop: Loop = { ms: 0, steps: {}, evals: {}, errors: 0, timeouts: 0 }
   const t0 = now()
   const step = async (name: string, tool: string, toolArgs: Record<string, unknown>) => {
+    const evalsBefore = stack.perfCounters()["page_evals"]
     const res = await stack.call(tool, toolArgs, session)
     loop.steps[name] = res.ms
+    if (typeof evalsBefore === "number") {
+      const evalsAfter = stack.perfCounters()["page_evals"]
+      if (typeof evalsAfter === "number") loop.evals[name] = Math.max(0, evalsAfter - evalsBefore)
+    }
     if (!res.ok) throw Object.assign(new Error(`${name}: ${res.text.slice(0, 200)}`), { timeout: res.timeout })
     return res
   }
@@ -129,6 +134,10 @@ const sections: Record<(typeof SECTIONS)[number], (stack: Stack, m: Metrics) => 
       m[`core.${pg}.p50`] = median(loops.map((l) => l.ms))
       m[`core.${pg}.p95`] = quantile(loops.map((l) => l.ms), 95)
       for (const s of Object.keys(loops[0]!.steps)) m[`core.${pg}.${s}.p50`] = median(loops.map((l) => l.steps[s]!))
+      for (const s of Object.keys(loops[0]!.evals)) {
+        const vals = loops.map((l) => l.evals[s]).filter((v): v is number => typeof v === "number")
+        if (vals.length) m[`core.${pg}.${s}Evals.p50`] = median(vals)
+      }
     }
   },
   async first(stack, m) {
@@ -205,6 +214,8 @@ const sections: Record<(typeof SECTIONS)[number], (stack: Stack, m: Metrics) => 
       for (const s of ["fill", "click"]) {
         const vals = ok.map((l) => l.steps[s]).filter((v): v is number => typeof v === "number")
         if (vals.length) m[`human.${s}.p50`] = median(vals)
+        const evalVals = ok.map((l) => l.evals[s]).filter((v): v is number => typeof v === "number")
+        if (evalVals.length) m[`human.${s}Evals.p50`] = median(evalVals)
       }
     } finally {
       await stack.setHumanInput(false).catch(() => undefined)
