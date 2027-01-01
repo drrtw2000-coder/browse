@@ -43,7 +43,7 @@ if (unknown.length) { console.error(`unknown sections: ${unknown.join(", ")} (kn
 const n = Number(args.n)
 const scaleNs = args.scale.split(",").map(Number).filter((x) => x > 0)
 const scaleMs = Number(args["scale-ms"])
-const head = { bin: path.resolve(args.bin ?? path.join(repoRoot, "rust/target/release/browse")), ext: path.resolve(args.ext ?? path.join(repoRoot, "dist")) }
+const head = { bin: path.resolve(args.bin ?? path.join(repoRoot, "rust/target/release", process.platform === "win32" ? "browse.exe" : "browse")), ext: path.resolve(args.ext ?? path.join(repoRoot, "dist")) }
 const base = args.compare ? { bin: path.resolve(args.compare), ext: path.resolve(args["compare-ext"] ?? path.join(path.dirname(args.compare), "dist")) } : undefined
 const outDir = path.resolve(args.out ?? path.join(os.tmpdir(), "browse-perf-results", new Date().toISOString().replace(/[:.]/g, "-")))
 fs.mkdirSync(outDir, { recursive: true })

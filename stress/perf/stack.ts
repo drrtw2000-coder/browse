@@ -27,9 +27,17 @@ function freePort(): Promise<number> {
 /** Chrome for Testing: $BROWSE_PERF_CHROME, else the newest Playwright-cached Chromium (which is CfT). */
 export function findChrome(): string {
   if (process.env.BROWSE_PERF_CHROME) return process.env.BROWSE_PERF_CHROME
-  const tails = ["chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", "chrome-linux64/chrome"]
-  for (const cache of [path.join(os.homedir(), "Library/Caches/ms-playwright"), path.join(os.homedir(), ".cache/ms-playwright")]) {
-    if (!fs.existsSync(cache)) continue
+  const tails = [
+    "chrome-win64/chrome.exe", "chrome-win/chrome.exe",
+    "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", "chrome-linux64/chrome",
+  ]
+  const caches = [
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "ms-playwright") : "",
+    path.join(os.homedir(), "AppData", "Local", "ms-playwright"),
+    path.join(os.homedir(), "Library/Caches/ms-playwright"), path.join(os.homedir(), ".cache/ms-playwright"),
+  ]
+  for (const cache of caches) {
+    if (!cache || !fs.existsSync(cache)) continue
     const dirs = fs.readdirSync(cache).filter((d) => /^chromium-\d+$/.test(d)).sort((a, b) => Number(b.slice(9)) - Number(a.slice(9)))
     for (const dir of dirs) for (const tail of tails) if (fs.existsSync(path.join(cache, dir, tail))) return path.join(cache, dir, tail)
   }
@@ -266,15 +274,23 @@ export class Stack {
     return Math.round(time.split(":").map(Number).reduce((acc, part) => acc * 60 + (part || 0), 0) * 1000)
   }
 
+  private killTree(pid: number, force: boolean) {
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", ...(force ? ["/F"] : [])], { stdio: "ignore" })
+    } else {
+      try { process.kill(-pid, force ? "SIGKILL" : "SIGTERM") } catch {}
+    }
+  }
+
   stop() { return (this.stopping ??= (async () => {
     this.booting = false
     try { this.mcpChild?.stdin?.end() } catch {}
     const killable = () => this.children.filter((c) => !this.failedChildren.has(c) && typeof c.pid === "number")
     const alive = () => killable().filter((c) => c.exitCode === null && c.signalCode === null)
-    for (const child of alive()) try { process.kill(-child.pid!, "SIGTERM") } catch {}
+    for (const child of alive()) this.killTree(child.pid!, false)
     const deadline = now() + 5_000
     while (now() < deadline && alive().length) await sleep(50)
-    for (const child of killable()) try { process.kill(-child.pid!, "SIGKILL") } catch {}
+    for (const child of killable()) this.killTree(child.pid!, true)
     await this.fixtures?.close().catch(() => undefined)
     if (!process.env.BROWSE_PERF_KEEP_RUN) fs.rmSync(this.runDir, { recursive: true, force: true })
     Stack.active.delete(this)
