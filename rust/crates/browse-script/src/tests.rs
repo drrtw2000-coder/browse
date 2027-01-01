@@ -73,7 +73,7 @@ impl Tool for Fake {
             "navigate" if args["url"].as_str().is_some_and(|u| u.contains("hang")) => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": "about:blank", "title": "", "navigated": false, "pending": true, "warning": "did not finish" }).to_string()),
             "navigate" => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": args["url"], "title": "T", "status": 200, "navigated": true }).to_string()),
             // Echo the upload args so a test can see what setInputFiles hands the tool.
-            "upload" | "pdf" | "click" => ToolOutput::text(args.to_string()),
+            "upload" | "pdf" | "click" | "wait_for" => ToolOutput::text(args.to_string()),
             "cut" => ToolOutput { structured_content: Some(json!({ "value": null, "truncated": "the result is 300002 characters" })), ..ToolOutput::text("\"xxxx\n… [truncated: the result is 300002 characters]") },
             "handoff" => {
                 tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0))).await;
@@ -102,7 +102,7 @@ fn front_context() -> (ToolContext, Arc<Front>) {
 }
 
 fn execute() -> Arc<dyn Tool> {
-    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut", "pdf", "click"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
+    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut", "pdf", "click", "wait_for"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
     crate::tools(&fakes).remove(0)
 }
 
@@ -172,6 +172,21 @@ async fn tools_and_errors() {
     // A result cut to fit (eval over its cap) fails the call instead of handing the script the cut JSON text.
     let cut = err("const r = await browse.cut({}); return r.length").await;
     assert!(cut.contains("cut: the result is 300002 characters") && cut.contains("call once per part"), "{cut}");
+}
+
+#[tokio::test]
+async fn wait_url_string_matches_whole_url_and_unroute_throws() {
+    // A plain-string waitForURL anchors an escaped regex (whole URL), never wait_for's substring `url`.
+    let echoed = ok("const seen = []; page._args = (o) => { seen.push(o); return o }; await page.waitForURL('https://example.com/a?x=1'); return seen[0]").await;
+    assert!(echoed.contains(r#"\"urlRegex\":\"^https://example"#), "{echoed}");
+    assert!(echoed.contains(r#"x=1$"#), "{echoed}");
+    assert!(!echoed.contains(r#"\"url\":"#), "{echoed}");
+    // unroute must not silently resolve when route() is unsupported.
+    let unrouted = err("await page.unroute()").await;
+    assert!(unrouted.contains("not supported") && unrouted.contains("network.start"), "{unrouted}");
+    // waitForNavigation throws on timeout instead of resolving late (tab-less page never navigates).
+    let timed_out = err("await page.waitForNavigation({ timeout: 250 })").await;
+    assert!(timed_out.contains("waitForNavigation timed out after 250 ms"), "{timed_out}");
 }
 
 #[tokio::test]

@@ -655,7 +655,10 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       } else if (url instanceof RegExp) {
         await tool("wait_for", this._args({ urlRegex: (url.flags.includes("i") ? "(?i)" : "") + url.source, timeout }))
       } else {
-        await tool("wait_for", this._args({ url: String(url), timeout }))
+        // A plain string matches the whole URL (Playwright semantics), not a substring:
+        // anchor an escaped regex instead of wait_for's substring/glob `url` pattern.
+        const exact = String(url).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        await tool("wait_for", this._args({ urlRegex: `^${exact}$`, timeout }))
       }
       if (options.waitUntil) await this.waitForLoadState(options.waitUntil, { timeout })
     }
@@ -666,7 +669,22 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       const before = this.url()
       const timeout = options.timeout ?? this._navigationTimeout ?? 30000
       const deadline = deadlineAfter(timeout)
-      while (this.url() === before && Date.now() < deadline) await sleep(100)
+      // Same-URL navigations (reloads) leave url() unchanged but replace the document:
+      // plant a token on the root element and watch it vanish. No-tab/plant failure
+      // falls back to URL changes only.
+      const token = `browse-nav-${Date.now()}-${Math.floor(Math.random() * 1e9)}`
+      let planted = false
+      try { await this.evaluate((t) => { document.documentElement.dataset.browseNavProbe = t }, token); planted = true } catch {}
+      for (;;) {
+        if (this.url() !== before) break
+        if (planted) {
+          let probe = token
+          try { probe = await this.evaluate(() => document.documentElement?.dataset?.browseNavProbe ?? null) } catch {}
+          if (probe !== token) break
+        }
+        if (Date.now() > deadline) throw makeError(`waitForNavigation timed out after ${timeout} ms`)
+        await sleep(100)
+      }
       if (options.url) await this.waitForURL(options.url, { timeout: remaining(deadline, 1) })
       await this.waitForLoadState(options.waitUntil || "load", { timeout: remaining(deadline, 1000) })
       return null
@@ -741,7 +759,7 @@ return { __browsePrelude: function (host, configJson, stateJson) {
       return tool("pdf", this._args({ path: options.path, format: options.format, width: inches(options.width, "width"), height: inches(options.height, "height"), landscape: options.landscape, margin, scale: options.scale, printBackground: options.printBackground, pageRanges: options.pageRanges || undefined, preferCSSPageSize: options.preferCSSPageSize }))
     }
     route() { unsupported("page.route()", "requests can't be intercepted; use network.start() to observe them") }
-    unroute() { return Promise.resolve() }
+    unroute() { unsupported("page.unroute()", "requests can't be intercepted; use network.start() to observe them") }
     setExtraHTTPHeaders() { unsupported("page.setExtraHTTPHeaders()", "headers can't be changed") }
     addInitScript() { unsupported("page.addInitScript()", "pages could see it; run page.evaluate() after navigating instead") }
     exposeFunction() { unsupported("page.exposeFunction()", "pages could see it; read page state with page.evaluate() instead") }
