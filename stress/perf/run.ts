@@ -297,7 +297,7 @@ const sections: Record<(typeof SECTIONS)[number], (stack: Stack, m: Metrics) => 
 
     const slowBefore = stack.perfCounters()
     const slow = await newTab(stack, stack.url("/perf/slow"))
-    const probe = await stack.call("eval", { tab: slow, expression: "window.__slow === true" })
+    const probe = await stack.call("eval", { tab: slow, expression: "document.documentElement.dataset.slow === '1'" })
     m["waits.slow.ok"] = probe.ok && /true/.test(probe.text) ? 1 : 0
     recordPerf(m, "waits.slow.counters", perfDelta(slowBefore, stack.perfCounters()))
     await closeTab(stack, slow)

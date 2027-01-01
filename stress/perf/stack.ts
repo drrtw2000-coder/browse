@@ -226,7 +226,8 @@ export class Stack {
 
   private sendMcp(method: string, params: Record<string, unknown>, timeoutMs = 60_000): Promise<any> {
     const child = this.mcpChild
-    if (!child?.stdin) return Promise.reject(new Error("mcp proxy not started"))
+    const stdin = child?.stdin
+    if (!stdin) return Promise.reject(new Error("mcp proxy not started"))
     const id = ++this.mcpId
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.mcpPending.delete(id); reject(new Error(`${method} timed out`)) }, timeoutMs)
@@ -234,7 +235,7 @@ export class Stack {
         resolve: (value: any) => { clearTimeout(timer); resolve(value) },
         reject: (error: Error) => { clearTimeout(timer); reject(error) },
       })
-      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
+      stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
     })
   }
 

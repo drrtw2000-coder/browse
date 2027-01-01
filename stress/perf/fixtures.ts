@@ -73,7 +73,7 @@ export async function startFixtures(): Promise<Fixtures> {
       case "/perf/slow": return send(slowThirdParty)
       case "/perf/slow.js": {
         const ms = Math.min(Number(url.searchParams.get("ms") ?? 0), 5_000)
-        setTimeout(() => send("window.__slow = true;", "text/javascript; charset=utf-8"), ms)
+        setTimeout(() => send("window.__slow = true; document.documentElement.dataset.slow = '1';", "text/javascript; charset=utf-8"), ms)
         return
       }
       case "/perf/network": return send(network)
