@@ -27,13 +27,16 @@ enum TabKey {
 }
 
 impl TabKey {
-    /// Whether two keys may name the same physical tab. Each tab has one numeric id and at most one unique chosen id,
-    /// but `browse mcp` cannot resolve a chosen id to its numeric id, so numeric and chosen keys order conservatively.
-    fn may_alias(&self, other: &Self) -> bool {
+    /// Whether two keys may name the same physical tab. Each tab has one numeric id and at most one unique chosen id.
+    /// A learned chosen->numeric alias (Phase 1b, from tool results) proves a numeric/chosen pair different;
+    /// without one, numeric and chosen keys still order conservatively.
+    fn may_alias(&self, other: &Self, aliases: &HashMap<String, i64>) -> bool {
         match (self, other) {
             (Self::Id(a), Self::Id(b)) => a == b,
             (Self::Chosen(a), Self::Chosen(b)) => a == b,
-            (Self::Id(_), Self::Chosen(_)) | (Self::Chosen(_), Self::Id(_)) => true,
+            (Self::Id(id), Self::Chosen(chosen)) | (Self::Chosen(chosen), Self::Id(id)) => {
+                matches!(aliases.get(chosen.as_str()), Some(mapped) if mapped == id) || !aliases.contains_key(chosen.as_str())
+            }
         }
     }
 }
@@ -84,6 +87,67 @@ fn tab_key(tab: &Value) -> Option<TabKey> {
     }
 }
 
+/// First numeric tab id a tool result proves (`tab`, structured content, tab lists, or a JSON text body).
+fn tab_id_in(value: &Value) -> Option<i64> {
+    match value {
+        Value::Object(map) => {
+            if let Some(id) = map.get("tab").and_then(Value::as_i64) {
+                return Some(id);
+            }
+            for key in ["structuredContent", "tabs", "newTabs"] {
+                if let Some(found) = map.get(key).and_then(tab_id_in) {
+                    return Some(found);
+                }
+            }
+            if let Some(content) = map.get("content").and_then(Value::as_array) {
+                for part in content {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                            if let Some(id) = tab_id_in(&parsed) {
+                                return Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Value::Array(list) => list.iter().find_map(tab_id_in),
+        Value::String(text) => serde_json::from_str::<Value>(text).ok().and_then(|parsed| tab_id_in(&parsed)),
+        _ => None,
+    }
+}
+
+/// Every number stored under `key` anywhere in a result (e.g. tabs-close `closed: [ids]`).
+fn numbers_under(value: &Value, key: &str) -> Vec<i64> {
+    let mut found = Vec::new();
+    match value {
+        Value::Object(map) => {
+            if let Some(hit) = map.get(key) {
+                match hit {
+                    Value::Number(_) => {
+                        if let Some(id) = hit.as_i64() {
+                            found.push(id);
+                        }
+                    }
+                    Value::Array(list) => found.extend(list.iter().filter_map(Value::as_i64)),
+                    _ => {}
+                }
+            }
+            for each in map.values() {
+                found.extend(numbers_under(each, key));
+            }
+        }
+        Value::Array(list) => {
+            for each in list {
+                found.extend(numbers_under(each, key));
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
 #[derive(Default)]
 pub(crate) struct TabOrder {
     state: Mutex<State>,
@@ -95,6 +159,8 @@ struct State {
     next: u64,
     queues: HashMap<TabKey, VecDeque<u64>>,
     barriers: VecDeque<u64>,
+    /// Chosen ids learned from tool results (chosen -> numeric), Phase 1b.
+    aliases: HashMap<String, i64>,
 }
 
 impl State {
@@ -105,7 +171,7 @@ impl State {
             Scope::Tabs(keys) => {
                 self.barriers.front().is_none_or(|&barrier| barrier > seq)
                     && self.queues.iter().all(|(other, queue)| {
-                        queue.front().is_none_or(|&front| front >= seq || !keys.iter().any(|key| key.may_alias(other)))
+                        queue.front().is_none_or(|&front| front >= seq || !keys.iter().any(|key| key.may_alias(other, &self.aliases)))
                     })
             }
             Scope::All => {
@@ -125,8 +191,18 @@ pub(crate) struct Ticket {
 impl TabOrder {
     /// Takes the call's place in line. Called on the thread that reads requests, so places follow arrival order.
     pub(crate) fn enqueue(self: &Arc<Self>, name: &str, arguments: &Value) -> Ticket {
-        let place = mode(name, arguments).map(|(scope, mode)| {
+        let place = mode(name, arguments).map(|(mut scope, mode)| {
             let mut state = self.state.lock().unwrap();
+            // Phase 1b: a chosen key with a learned alias queues under its numeric id.
+            if let Scope::Tabs(keys) = &mut scope {
+                for key in keys.iter_mut() {
+                    if let TabKey::Chosen(chosen) = key {
+                        if let Some(id) = state.aliases.get(chosen.as_str()) {
+                            *key = TabKey::Id(*id);
+                        }
+                    }
+                }
+            }
             let seq = state.next;
             state.next += 1;
             match &scope {
@@ -145,6 +221,56 @@ impl TabOrder {
     /// Wakes waiting calls so a cancelled one notices.
     pub(crate) fn wake(&self) {
         self.turn.notify_all();
+    }
+
+    /// Phase 1b: record a chosen->numeric alias learned from a tool result; wakes waiters to recheck.
+    pub(crate) fn learn(&self, chosen: &str, numeric: i64) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.aliases.insert(chosen.to_string(), numeric);
+        }
+        self.turn.notify_all();
+    }
+
+    pub(crate) fn forget(&self, chosen: &str) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.aliases.remove(chosen);
+        }
+        self.turn.notify_all();
+    }
+
+    fn forget_numeric(&self, numeric: i64) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.aliases.retain(|_, mapped| *mapped != numeric);
+        }
+        self.turn.notify_all();
+    }
+
+    /// Learns the chosen<->numeric mapping a finished call proved, from its arguments and result.
+    /// A `tabs close` result instead forgets the closed tabs' aliases (ids can be reused later).
+    pub(crate) fn learn_from_result(&self, tool: &str, arguments: &Value, result: &Value) {
+        if tool == "tabs" && arguments.get("action").and_then(Value::as_str) == Some("close") {
+            if let Some(TabKey::Chosen(name)) = arguments.get("tab").and_then(tab_key) {
+                self.forget(&name);
+            }
+            if let Some(list) = arguments.get("tabs").and_then(Value::as_array) {
+                for value in list {
+                    if let Some(TabKey::Chosen(name)) = tab_key(value) {
+                        self.forget(&name);
+                    }
+                }
+            }
+            for id in numbers_under(result, "closed") {
+                self.forget_numeric(id);
+            }
+            return;
+        }
+        let Some(TabKey::Chosen(chosen)) = arguments.get("tab").and_then(tab_key) else { return };
+        if let Some(numeric) = tab_id_in(result) {
+            self.learn(&chosen, numeric);
+        }
     }
 
     fn leave(&self, scope: &Scope, seq: u64) {
@@ -245,6 +371,26 @@ mod tests {
         }
         assert_eq!(*log.lock().unwrap(), vec!["fill", "click", "snapshot"]);
         assert!(order.state.lock().unwrap().queues.is_empty());
+    }
+
+    #[test]
+    fn learned_alias_orders_chosen_and_numeric_as_one_tab_only() {
+        let order = Arc::new(TabOrder::default());
+        order.learn("work-mail", 7);
+        // Same physical tab via chosen (normalized to Id(7) at enqueue) and numeric: the second waits.
+        let mut first = order.enqueue("click", &json!({ "tab": "work-mail" }));
+        let mut second = order.enqueue("click", &json!({ "tab": 7 }));
+        assert!(!is_ready(&order, &second), "learned alias must order chosen vs numeric as one tab");
+        assert!(first.wait(|| false));
+        drop(first);
+        assert!(second.wait(|| false));
+        drop(second);
+        // A different learned tab stays parallel with tab 7 (proven different, not conservatively aliased).
+        order.learn("play", 9);
+        let mut play = order.enqueue("snapshot", &json!({ "tab": "play" }));
+        let mut other = order.enqueue("snapshot", &json!({ "tab": 7 }));
+        assert!(other.wait(|| false), "unrelated tabs must not wait");
+        drop(play);
     }
 
     #[test]

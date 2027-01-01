@@ -339,6 +339,14 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                         return;
                     }
                     let (mut result, reached_relay) = call(&params, &client, &key, events_enabled);
+                    if reached_relay {
+                        // Phase 1b: learn chosen->numeric aliases from proven results so later
+                        // numeric/chosen calls for unrelated tabs stop aliasing conservatively.
+                        let tool_name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+                        let tool_arguments = params.get("arguments").unwrap_or(&Value::Null);
+                        let result_value = serde_json::to_value(&result).unwrap_or(Value::Null);
+                        running.order.learn_from_result(tool_name, tool_arguments, &result_value);
+                    }
                     drop(ticket);
                     if let Some(epoch) = watch_epoch
                         && reached_relay
