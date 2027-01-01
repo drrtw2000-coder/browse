@@ -40,6 +40,13 @@ enum Prepare {
     Failed(anyhow::Error),
 }
 
+/// Phase 2: in-page action transactions (one-eval planPoint/verifyHit) are on unless opted out;
+/// `OPENCODE_BROWSER_TX_ACTIONS=off` restores the legacy checkStates/clickPoint/hitTest sequence.
+fn tx_actions_enabled() -> bool {
+    static TX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TX.get_or_init(|| !matches!(std::env::var("OPENCODE_BROWSER_TX_ACTIONS"), Ok(v) if v == "off" || v == "0"))
+}
+
 impl From<anyhow::Error> for Prepare {
     fn from(error: anyhow::Error) -> Self {
         let message = error.to_string();
@@ -112,7 +119,13 @@ async fn prepare(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved
     if !options.force {
         let states: Vec<&str> = if options.enabled { vec!["visible", "enabled", "stable"] } else { vec!["visible", "stable"] };
         loop {
-            let state = page.call_element(element, "checkStates", vec![v(&states)], true).await?;
+            // Phase 2: planPoint returns the states verdict (with point/hit/rect) in a single eval.
+            let state = if tx_actions_enabled() {
+                let plan = page.call_element(element, "planPoint", vec![v(&states), v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?;
+                plan["states"].clone()
+            } else {
+                page.call_element(element, "checkStates", vec![v(&states)], true).await?
+            };
             match state.as_str().unwrap_or("ok") {
                 "ok" => break,
                 "notconnected" => return Err(Prepare::Detached),
@@ -154,12 +167,23 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
         scroll_into_view(page, input, element).await?;
         (None, ScrollOutcome::Skipped)
     };
+    let tx = tx_actions_enabled();
     let mut hit_attempts = 0;
     let mut rescrolled = false;
     let mut last_box: Option<[f64; 4]> = None;
     let move_deadline = Instant::now() + MOVE_WAIT;
     loop {
-        let point = page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?;
+        // Phase 2: one planPoint eval yields the click point and this frame's hit verdict together
+        // (legacy: separate clickPoint + hitTest evals). The ancestor-frame chain is still walked per owner.
+        let (point, planned_hit, planned_serial) = if tx {
+            let plan = page.call_element(element, "planPoint", vec![v(Vec::<&str>::new()), v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?;
+            if plan["states"].as_str() == Some("notconnected") {
+                return Err(Prepare::Detached);
+            }
+            (plan["point"].clone(), plan["hit"].as_str().map(str::to_owned), plan["serial"].as_u64())
+        } else {
+            (page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?, None, None)
+        };
         if point.is_null() {
             if !wait_for_point || Instant::now() >= deadline || options.force {
                 return Ok(None);
@@ -173,6 +197,9 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
             continue;
         }
         let center = Point { x: point["x"].as_f64().unwrap_or(0.0), y: point["y"].as_f64().unwrap_or(0.0) };
+        // A scroll below moves the element after the plan was taken, so its hit verdict is stale and the
+        // legacy hitTest re-checks at the new position (the serial stays valid for verifyHit either way).
+        let mut plan_fresh = true;
         if !point["inViewport"].as_bool().unwrap_or(true) {
             if track_scroll {
                 if !rescrolled {
@@ -185,6 +212,7 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                 }
             } else {
                 let _ = page.scroll_element_into_view(element).await;
+                plan_fresh = false;
             }
         }
         let scattered = input.human() && options.position.is_none();
@@ -200,10 +228,30 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
             return Ok(Some(mapped.point));
         }
         let mut local_point = candidate;
-        let mut hit = hit_test(page, element, candidate, &mapped.chain).await?;
+        let mut hit = if tx && plan_fresh && candidate == center {
+            match planned_hit.as_deref() {
+                Some("done") => hit_test_chain(page, &mapped.chain).await?,
+                Some("notconnected") => bail!("The element's document changed while checking it"),
+                Some(cover) => Some(cover.to_string()),
+                None => hit_test_chain(page, &mapped.chain).await?,
+            }
+        } else if tx && plan_fresh && candidate != center {
+            // Scattered (human) aim: verifyHit re-tests the planned element at the scattered point.
+            match planned_serial {
+                Some(serial) => verify_hit(page, element, serial, candidate.x, candidate.y, &mapped.chain).await?,
+                None => hit_test(page, element, candidate, &mapped.chain).await?,
+            }
+        } else {
+            hit_test(page, element, candidate, &mapped.chain).await?
+        };
         if hit.is_some() && candidate != center {
             let center_mapped = page.offset_to_page_with_origin(element, center).await?;
-            if hit_test(page, element, center, &center_mapped.chain).await?.is_none() {
+            let center_clear = if tx && plan_fresh {
+                matches!(planned_hit.as_deref(), Some("done")) && hit_test_chain(page, &center_mapped.chain).await?.is_none()
+            } else {
+                hit_test(page, element, center, &center_mapped.chain).await?.is_none()
+            };
+            if center_clear {
                 mapped = center_mapped;
                 local_point = center;
                 hit = None;
@@ -226,6 +274,10 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                     input.expect_frame(element.clone(), name, mapped.point, local_point, wait);
                 } else {
                     input.expect_hit_target(element.clone(), name, mapped.point, local_point);
+                }
+                // Phase 2: the post-move revalidation reuses this plan's serial for its verifyHit.
+                if tx && let Some(serial) = planned_serial {
+                    input.set_expected_serial(serial);
                 }
                 return Ok(Some(mapped.point));
             }
@@ -288,7 +340,12 @@ pub(crate) async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Poin
         Some(cover) => return Ok(Some(cover.to_string())),
         None => {}
     }
-    // An overlay in a parent document can cover the whole iframe.
+    hit_test_chain(page, chain).await
+}
+
+/// The chain part of `hit_test`: each enclosing iframe owner in its own frame (an overlay in a parent document
+/// can cover the whole iframe). Phase 2: split out so a planPoint/verifyHit verdict can reuse it.
+pub(crate) async fn hit_test_chain(page: &Arc<TabPage>, chain: &[(Element, Point)]) -> Result<Option<String>> {
     for (owner, point) in chain {
         let result = page.call_element(owner, "hitTest", vec![v(point.x), v(point.y)], true).await?;
         match result.as_str() {
@@ -298,6 +355,20 @@ pub(crate) async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Poin
         }
     }
     Ok(None)
+}
+
+/// Phase 2: post-move verification of the element `planPoint` planned under `serial`, at local point
+/// (`x`, `y`): one verifyHit eval for the element's own frame, then the ancestor chain as `hit_test` walks it.
+pub(crate) async fn verify_hit(page: &Arc<TabPage>, element: &Element, serial: u64, x: f64, y: f64, chain: &[(Element, Point)]) -> Result<Option<String>> {
+    let result = page.call_element(element, "verifyHit", vec![v(serial), v(x), v(y)], true).await?;
+    if result["ok"].as_bool() == Some(true) {
+        return hit_test_chain(page, chain).await;
+    }
+    match result["top"].as_str() {
+        Some("notconnected") => bail!("The element's document changed while checking it"),
+        Some(cover) => Ok(Some(cover.to_string())),
+        None => hit_test_chain(page, chain).await,
+    }
 }
 
 /// Scrolls an element into view; with human input, the page (or a clipping nested scroller) first scrolls toward it in

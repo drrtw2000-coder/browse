@@ -61,6 +61,8 @@ pub(crate) struct ExpectedFrame {
     local: Point,
     /// Present when `actions::reach` scrolled a child frame and compositor routing must be synced before pressing.
     timeout: Option<std::time::Duration>,
+    /// Phase 2: the `planPoint` serial that planned this target, for one-eval verifyHit revalidation.
+    serial: Option<u64>,
 }
 
 /// Scoped input step tracking phase-local dispatches without clearing cumulative `Input` delivery state.
@@ -615,13 +617,20 @@ impl<'a> Input<'a> {
     /// frame-local client CSS pixels), so the next pointer action targeting `point` verifies compositor routing and
     /// revalidates the element and ancestor iframe hit tests before pressing.
     pub(crate) fn expect_frame(&mut self, element: Element, name: String, point: Point, local: Point, timeout: std::time::Duration) {
-        self.target_frame = Some(ExpectedFrame { element, name, point, local, timeout: Some(timeout) });
+        self.target_frame = Some(ExpectedFrame { element, name, point, local, timeout: Some(timeout), serial: None });
     }
 
     /// Records a non-forced element that `actions::reach` hit-tested at `point` without scrolling a child frame, so a
     /// human drag can revalidate it after approaching `point` before pressing.
     pub(crate) fn expect_hit_target(&mut self, element: Element, name: String, point: Point, local: Point) {
-        self.target_frame = Some(ExpectedFrame { element, name, point, local, timeout: None });
+        self.target_frame = Some(ExpectedFrame { element, name, point, local, timeout: None, serial: None });
+    }
+
+    /// Phase 2: stamps the pending expectation with the `planPoint` serial that planned its target.
+    pub(crate) fn set_expected_serial(&mut self, serial: u64) {
+        if let Some(target) = self.target_frame.as_mut() {
+            target.serial = Some(serial);
+        }
     }
 
     /// Removes and returns the pending element expectation so an unrelated pointer move cannot consume or trigger it.
@@ -661,7 +670,12 @@ impl<'a> Input<'a> {
                 target.name, landed.x, landed.y
             )));
         }
-        if let Some(cover) = crate::actions::hit_test(self.page, &target.element, expected_local, &chain).await? {
+        // Phase 2: with a planned serial, one verifyHit eval re-tests the planned element; otherwise the legacy hitTest.
+        let cover = match target.serial {
+            Some(serial) => crate::actions::verify_hit(self.page, &target.element, serial, expected_local.x, expected_local.y, &chain).await?,
+            None => crate::actions::hit_test(self.page, &target.element, expected_local, &chain).await?,
+        };
+        if let Some(cover) = cover {
             return Err(crate::actions::covered_error(&target.name, &cover, landed, false));
         }
         if self.page.blocking_dialog().is_some() {
