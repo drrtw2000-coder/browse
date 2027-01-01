@@ -1345,4 +1345,20 @@ mod warning_tests {
         add_warnings(&mut quiet, Vec::new());
         assert_eq!(quiet.structured_content, Some(json!({ "value": 1 })));
     }
+
+    #[test]
+    fn lane_modes_classify_tools() {
+        assert_eq!(lane_mode("snapshot", &json!({})), LaneMode::Write);
+        assert_eq!(lane_mode("wait_for", &json!({})), LaneMode::Read);
+        assert_eq!(lane_mode("dialog", &json!({})), LaneMode::Exempt);
+        assert_eq!(lane_mode("tabs", &json!({"action": "list"})), LaneMode::Read);
+        assert_eq!(lane_mode("tabs", &json!({"action": "close"})), LaneMode::Write);
+    }
+
+    #[test]
+    fn lane_tabs_sorted_deduped() {
+        assert_eq!(lane_tabs(&json!({"tab": 7, "tabs": [3, 7, 1]})), vec![1, 3, 7]);
+        assert!(lane_tabs(&json!({})).is_empty());
+        assert!(lane_tabs(&json!({"tab": "work-mail"})).is_empty());
+    }
 }
