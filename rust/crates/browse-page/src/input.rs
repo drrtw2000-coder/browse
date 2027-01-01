@@ -1684,6 +1684,30 @@ mod tests {
                 };
                 return Ok(Ok(browse_core::Evaluated::Json(rect)));
             }
+            if decl.contains("return this.planPoint(...args)") {
+                // Phase 2: one plan carries the states verdict, the point and a serial. The fed hit verdicts
+                // (hit_results) are consumed by verifyHit in `reach` (scattered aim) and the post-approach
+                // revalidation, mirroring the legacy per-check hitTest sequence.
+                let point = match token {
+                    "src" => serde_json::json!({ "x": 100.0, "y": 100.0, "width": 40.0, "height": 40.0, "inViewport": true }),
+                    "dst" => serde_json::json!({ "x": 220.0, "y": 320.0, "width": 40.0, "height": 40.0, "inViewport": true }),
+                    _ => serde_json::json!({ "x": 0.0, "y": 0.0, "inViewport": true }),
+                };
+                return Ok(Ok(browse_core::Evaluated::Json(serde_json::json!({ "states": "ok", "point": point, "hit": "done", "serial": 1 }))));
+            }
+            if decl.contains("return this.verifyHit(...args)") {
+                let frame = match receiver {
+                    browse_core::Receiver::Ref(r) => r.frame.as_str().to_string(),
+                    browse_core::Receiver::Global(r) => r.frame.as_str().to_string(),
+                };
+                self.hit_calls.lock().unwrap().push(frame);
+                let res = self.hit_results.lock().unwrap().pop_front().unwrap_or("done");
+                return Ok(Ok(browse_core::Evaluated::Json(if res == "done" {
+                    serde_json::json!({ "ok": true })
+                } else {
+                    serde_json::json!({ "ok": false, "top": res })
+                })));
+            }
             if decl.contains("return this.clickPoint(...args)") {
                 let pt = match token {
                     "src" => serde_json::json!({ "x": 100.0, "y": 100.0, "width": 40.0, "height": 40.0, "inViewport": true }),

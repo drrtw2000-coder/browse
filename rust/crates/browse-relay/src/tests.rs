@@ -1593,7 +1593,14 @@ async fn memory_after_big_results() {
 }
 
 fn exited_pid() -> u32 {
-    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let mut command = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "exit"]);
+        c
+    } else {
+        std::process::Command::new("true")
+    };
+    let mut child = command.spawn().unwrap();
     let pid = child.id();
     child.wait().unwrap();
     pid

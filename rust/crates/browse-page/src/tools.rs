@@ -1872,6 +1872,13 @@ mod tests {
                 "point" | "scrollAndPoint" => Ok(Ok(browse_core::Evaluated::Json(json!({ "ok": true, "x": 10.0, "y": 10.0 })))),
                 "rect" => Ok(Ok(browse_core::Evaluated::Json(json!({ "x": 10.0, "y": 10.0, "width": 20.0, "height": 20.0 })))),
                 "isSecret" | "isTextEntry" => Ok(Ok(browse_core::Evaluated::Json(json!(false)))),
+                "planPoint" => Ok(Ok(browse_core::Evaluated::Json(json!({
+                    "states": "ok",
+                    "point": { "x": 0.0, "y": 0.0, "inViewport": true },
+                    "hit": "done",
+                    "serial": 1,
+                })))),
+                "verifyHit" => Ok(Ok(browse_core::Evaluated::Json(json!({ "ok": true })))),
                 "focusForTyping" => {
                     if self.interrupt_first_focus.swap(false, Ordering::SeqCst) {
                         return Err(browse_core::DriverError::Interrupted { message: format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND), reattached: true });
@@ -2161,7 +2168,7 @@ mod tests {
         assert!(!out.is_error, "{}", text_of(&out));
         let entries = log.lock().unwrap().clone();
         assert_eq!(entries.iter().find(|(op, _)| op == "query").map(|(_, a)| *a), Some(false), "initial resolve must run without eviction: {entries:?}");
-        assert_eq!(entries.iter().find(|(op, _)| op == "clickPoint" || op == "hitTest").map(|(_, a)| *a), Some(false), "ensure_reachable must run without eviction: {entries:?}");
+        assert_eq!(entries.iter().find(|(op, _)| op == "planPoint" || op == "clickPoint" || op == "hitTest").map(|(_, a)| *a), Some(false), "ensure_reachable must run without eviction: {entries:?}");
         let fills: Vec<bool> = entries.iter().filter(|(op, _)| op == "fill").map(|(_, a)| *a).collect();
         assert_eq!(fills, vec![true, true], "both initial fill and INTERRUPTED_COMMAND retry run with eviction: {entries:?}");
         let enters: Vec<bool> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, a)| *a).collect();
@@ -2412,7 +2419,7 @@ mod tests {
     #[tokio::test]
     async fn click_retries_when_cut_off_before_the_press() {
         let click_tool = tools().into_iter().find(|t| t.spec().name == "click").unwrap();
-        for (op, presses, ok) in [("hitTest", 1, true), ("down", 1, false)] {
+        for (op, presses, ok) in [("planPoint", 1, true), ("down", 1, false)] {
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
             let driver = Arc::new(ProtectedFlowDriver {
                 events: tokio::sync::broadcast::channel(16).0,

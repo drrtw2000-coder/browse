@@ -1035,10 +1035,10 @@
     },
     // Phase 2: re-hit-test the element a planPoint serial planned, at (x, y) in this frame. "done" when the
     // element (or its label) would receive the point, else the covering element's description.
-    verifyHit(serial, x, y) {
-      const element = this.plannedPoints?.get(serial)?.deref()
-      if (!element?.isConnected) return { ok: false, top: "notconnected" }
-      const hit = this.hitTest(element, x, y)
+    verifyHit(element, serial, x, y) {
+      const target = this.plannedPoints?.get(serial)?.deref() ?? element
+      if (!target?.isConnected) return { ok: false, top: "notconnected" }
+      const hit = this.hitTest(target, x, y)
       return hit === "done" ? { ok: true, top: null } : { ok: false, top: hit }
     },
     // Where the iframe's content box starts in this document's viewport, and how much a CSS transform on the iframe

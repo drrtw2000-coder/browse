@@ -231,7 +231,7 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
         let mut hit = if tx && plan_fresh && candidate == center {
             match planned_hit.as_deref() {
                 Some("done") => hit_test_chain(page, &mapped.chain).await?,
-                Some("notconnected") => bail!("The element's document changed while checking it"),
+                Some("notconnected") => return Err(anyhow!("The element's document changed while checking it").into()),
                 Some(cover) => Some(cover.to_string()),
                 None => hit_test_chain(page, &mapped.chain).await?,
             }

@@ -254,7 +254,7 @@ mod tests {
         let accepts = Arc::new(AtomicUsize::new(0));
         let endpoint = serve_once(accepts.clone());
         for _ in 0..3 {
-            let response = request(&endpoint, "GET", "/version", &[], None, Some(Duration::from_secs(5))).unwrap();
+            let response = request(&endpoint, "GET", "/version", &[], None, Some(Duration::from_secs(5))).map_err(|e| e.to_string()).unwrap();
             assert_eq!(response.status, 200);
             assert_eq!(response.body, b"ok");
         }

@@ -387,7 +387,7 @@ mod tests {
         drop(second);
         // A different learned tab stays parallel with tab 7 (proven different, not conservatively aliased).
         order.learn("play", 9);
-        let mut play = order.enqueue("snapshot", &json!({ "tab": "play" }));
+        let play = order.enqueue("snapshot", &json!({ "tab": "play" }));
         let mut other = order.enqueue("snapshot", &json!({ "tab": 7 }));
         assert!(other.wait(|| false), "unrelated tabs must not wait");
         drop(play);
