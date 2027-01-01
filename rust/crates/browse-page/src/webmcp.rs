@@ -28,19 +28,22 @@ pub(crate) async fn webmcp(ctx: ToolContext, args: Value) -> Result<ToolOutput> 
     // Phase 3: list every frame in parallel under one global deadline (was sequential,
     // up to two timeouts per frame). join_all preserves frame order in the result.
     let deadline = Instant::now() + timeout;
-    let listings = futures_util::future::join_all(frames.iter().enumerate().map(|(index, frame)| async move {
+    let page = &c.page;
+    let listings = futures_util::future::join_all(frames.iter().enumerate().map(|(index, frame)| {
         let label = if counts[&frame.url] > 1 { format!("{} (frame {index})", frame.url) } else { frame.url.clone() };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let listed = tokio::time::timeout(remaining, c.page.call_value(&frame.id, "webmcpList", vec![], false)).await;
-        // A polyfill defines modelContext in the page's own world only; look there when browse's world has none.
-        let (listed, main_world) = match listed {
-            Ok(Ok(Value::Null)) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                (tokio::time::timeout(remaining, webmcp_main_world(&c.page, &frame.id, "webmcpList", vec![])).await, true)
-            }
-            other => (other, false),
-        };
-        (index, frame, label, main_world, listed)
+        async move {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let listed = tokio::time::timeout(remaining, page.call_value(&frame.id, "webmcpList", vec![], false)).await;
+            // A polyfill defines modelContext in the page's own world only; look there when browse's world has none.
+            let (listed, main_world) = match listed {
+                Ok(Ok(Value::Null)) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    (tokio::time::timeout(remaining, webmcp_main_world(page, &frame.id, "webmcpList", vec![])).await, true)
+                }
+                other => (other, false),
+            };
+            (index, frame, label, main_world, listed)
+        }
     }))
     .await;
     for (index, frame, label, main_world, listed) in listings {

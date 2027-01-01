@@ -12,6 +12,7 @@ browse-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 regex-lite = "0.1"
 
 [dev-dependencies]
