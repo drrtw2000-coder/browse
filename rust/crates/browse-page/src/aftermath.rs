@@ -246,8 +246,8 @@ async fn describe_aftermath(
             match popups_of(ctx, page.tab()).await {
                 Ok(tabs) if tabs.iter().filter(|t| !before.tabs.contains(&t.tab)).count() >= popups => break,
                 Ok(_) => {
-                    browse_core::perf::inc_popup_sleep();
-                    tokio::time::sleep(Duration::from_millis(100)).await
+                    // Phase 3: event-first wait chunk; the heartbeat rechecks the tab list.
+                    page.wait_until(Duration::from_millis(100), Duration::from_millis(100), |page| page.dialog().is_some()).await;
                 }
                 Err(_) => break,
             }

@@ -1,6 +1,7 @@
 //! WebMCP (`navigator.modelContext`) tool discovery and invocation across frames.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
 use browse_core::{Arg as DriverArg, CallOptions, Evaluated, FrameId, Realm, Receiver, Returns, ToolContext, ToolOutput, World};
@@ -24,15 +25,27 @@ pub(crate) async fn webmcp(ctx: ToolContext, args: Value) -> Result<ToolOutput> 
     let mut available = false;
     let mut discovered: usize = 0;
     let mut tools: Vec<(String, bool, Value)> = Vec::new();
-    for (index, frame) in frames.iter().enumerate() {
+    // Phase 3: list every frame in parallel under one global deadline (was sequential,
+    // up to two timeouts per frame). join_all preserves frame order in the result.
+    let deadline = Instant::now() + timeout;
+    let listings = futures_util::future::join_all(frames.iter().enumerate().map(|(index, frame)| async move {
         let label = if counts[&frame.url] > 1 { format!("{} (frame {index})", frame.url) } else { frame.url.clone() };
-        let listed = tokio::time::timeout(timeout, c.page.call_value(&frame.id, "webmcpList", vec![], false)).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let listed = tokio::time::timeout(remaining, c.page.call_value(&frame.id, "webmcpList", vec![], false)).await;
         // A polyfill defines modelContext in the page's own world only; look there when browse's world has none.
         let (listed, main_world) = match listed {
-            Ok(Ok(Value::Null)) => (tokio::time::timeout(timeout, webmcp_main_world(&c.page, &frame.id, "webmcpList", vec![])).await, true),
+            Ok(Ok(Value::Null)) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                (tokio::time::timeout(remaining, webmcp_main_world(&c.page, &frame.id, "webmcpList", vec![])).await, true)
+            }
             other => (other, false),
         };
+        (index, frame, label, main_world, listed)
+    }))
+    .await;
+    for (index, frame, label, main_world, listed) in listings {
         let Ok(Ok(Value::Array(list))) = listed else { continue };
+        let _ = index;
         available = true;
         for raw in list {
             discovered += 1;
