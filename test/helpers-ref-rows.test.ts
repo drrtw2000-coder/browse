@@ -102,6 +102,7 @@ function page(items: string[]) {
     }
     fill: (el: unknown, value: string, selectOnly?: boolean) => string
     rememberRefs: (refs: unknown[], merge: boolean) => number
+    commitRefs: (epoch: number, refs: unknown[], merge: boolean) => number
     refResolve: (id: string, role: string, name: string | null, selector: string) => unknown
     refStale: (id: string, role: string, name: string, selector: string) => string
   }
@@ -123,6 +124,16 @@ test("an empty name is checked on both remembered elements and selector matches"
     expect(helpers.refResolve(id, "button", null, "#save")).toBe(save)
   }
   expect(helpers.refStale("e1", "button", "", "#save")).toContain('unnamed button now reads "Delete"')
+})
+
+test("an older commitRefs epoch cannot overwrite a newer registry", () => {
+  const { helpers, save } = page([])
+  const ref = (id: string) => [{ id, role: "button", name: "Save", selector: "#save" }]
+  expect(helpers.commitRefs(2, ref("e1"), false)).toBe(1)
+  expect(helpers.commitRefs(1, ref("e2"), false)).toBe(0)
+  expect(helpers.refResolve("e1", "button", "Save", "#save")).toBe(save)
+  expect(helpers.commitRefs(3, ref("e2"), false)).toBe(1)
+  expect(helpers.commitRefs(3, ref("e3"), true)).toBe(2)
 })
 
 test("changing an unnamed textbox to a named button makes its ref stale", () => {

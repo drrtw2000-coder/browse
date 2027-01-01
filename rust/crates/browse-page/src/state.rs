@@ -18,6 +18,8 @@ pub struct RefTarget {
     pub name: Option<String>,
     /// Set when the element is inside an iframe: the frame and its document generation when the ref was captured.
     pub frame: Option<(String, u64)>,
+    /// The snapshot commit epoch that (last) issued this ref (Phase 1c).
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +59,10 @@ pub struct RefRegistry {
     pub frame_keys: HashMap<String, String>,
     pub next_frame_key: u64,
     pub aria: Option<AriaRefs>,
+    /// Epoch of the newest snapshot whose ref commit was applied (Phase 1c).
+    pub epoch: u64,
+    /// Epochs handed out to in-flight snapshots; reserving at capture start orders commits by capture start.
+    pub epoch_reserved: u64,
 }
 
 /// A safety limit on the refs partial snapshots add up; the oldest go first.
@@ -82,6 +88,23 @@ impl RefRegistry {
         self.known.extend(added);
         let excess = self.known.len().saturating_sub(MAX_KNOWN_REFS);
         self.known.drain(..excess);
+    }
+
+    /// Phase 1c: reserves the next snapshot epoch. Taken when a snapshot starts capturing, so a slow older
+    /// capture that finishes after a newer one is recognised as stale and cannot regress the registry.
+    pub fn reserve_epoch(&mut self) -> u64 {
+        self.epoch_reserved += 1;
+        self.epoch_reserved
+    }
+
+    /// Whether a snapshot with `epoch` may still apply its ref commit, and if so records it as the newest.
+    /// An epoch lower than the committed one lost the race to a newer snapshot and must not overwrite it.
+    pub fn commit_epoch(&mut self, epoch: u64) -> bool {
+        if epoch < self.epoch {
+            return false;
+        }
+        self.epoch = epoch;
+        true
     }
 
     pub fn frame_key(&mut self, frame: &str) -> String {
@@ -335,6 +358,18 @@ mod tests {
         drop(first);
         second.release().await;
         assert_eq!(released(), ["obj-2", "obj-1"]);
+    }
+
+    #[test]
+    fn epochs_reserve_monotonically_and_stale_commits_lose() {
+        let mut refs = RefRegistry::default();
+        let first = refs.reserve_epoch();
+        let second = refs.reserve_epoch();
+        assert_eq!((first, second), (1, 2));
+        assert!(refs.commit_epoch(second), "the newer snapshot commits first");
+        assert!(!refs.commit_epoch(first), "the older snapshot finishing late must not regress the registry");
+        assert_eq!(refs.epoch, 2);
+        assert!(refs.commit_epoch(2), "an equal epoch is the same commit, idempotent");
     }
 
     /// Refs a partial snapshot left out stay known, each once with its latest identity; a complete snapshot or

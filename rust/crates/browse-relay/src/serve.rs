@@ -818,8 +818,8 @@ fn lanes_enabled() -> bool {
 fn lane_mode(tool: &str, arguments: &Value) -> LaneMode {
     match tool {
         "dialog" | "handoff" | "demonstrate" => LaneMode::Exempt,
-        // Snapshot stays Write until refs v2 makes capture pure (Phase 1c).
-        "wait_for" | "screenshot" | "find" | "status" => LaneMode::Read,
+        // Phase 1c: snapshot capture is pure and its ref commit is epoch-guarded, so snapshot is a Read lane.
+        "snapshot" | "wait_for" | "screenshot" | "find" | "status" => LaneMode::Read,
         "tabs" => match arguments.get("action").and_then(Value::as_str) {
             Some("list") | Some("get") => LaneMode::Read,
             _ => LaneMode::Write,
@@ -1348,7 +1348,7 @@ mod warning_tests {
 
     #[test]
     fn lane_modes_classify_tools() {
-        assert_eq!(lane_mode("snapshot", &json!({})), LaneMode::Write);
+        assert_eq!(lane_mode("snapshot", &json!({})), LaneMode::Read);
         assert_eq!(lane_mode("wait_for", &json!({})), LaneMode::Read);
         assert_eq!(lane_mode("dialog", &json!({})), LaneMode::Exempt);
         assert_eq!(lane_mode("tabs", &json!({"action": "list"})), LaneMode::Read);

@@ -798,8 +798,10 @@ async fn capture_main(
 
 /// The compact snapshot; registers refs in the tab's state.
 pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options) -> Result<String> {
+    // Phase 1c: reserve this snapshot's commit epoch before capturing (see RefRegistry::reserve_epoch).
+    let epoch = tab_state.refs.lock().unwrap().reserve_epoch();
     if options.aria {
-        return aria_snapshot(page, tab_state, options).await;
+        return aria_snapshot(page, tab_state, options, epoch).await;
     }
     page.ensure_no_dialog().await?;
     if options.diff && options.delta {
@@ -865,7 +867,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         }
     }
     let captured_frame = std::sync::Mutex::new(scope.frame.clone());
-    let capture = if options.diff {
+    let mut capture = if options.diff {
         capture_main(page, &scope, &captured_frame, &settings, deadline, true, true).await?
     } else {
         let probe = settle::PageProbe { page, frame: (!scope.follows_main).then_some(scope.frame.as_str()) };
@@ -1046,7 +1048,10 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         // usable, and stay bound to the elements they meant (the page merges this snapshot's refs into those it remembers).
         let partial = find.is_some() || scope.signature["kind"] != "page" || page_read;
         let merge = partial && refs.tab == Some(page.tab()) && refs.document == Some(document);
-        if !merge {
+        // Phase 1c: a stale capture (a newer snapshot committed while this one captured) still renders for its
+        // caller, but must not regress the registry, baselines or known refs a newer snapshot applied.
+        let fresh = epoch >= refs.epoch;
+        if !merge && fresh {
             refs.selectors.clear();
         }
         for entry in &rendered {
@@ -1060,7 +1065,9 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             let checked_name = if checked_role.is_some() { entry.identity_name.clone() } else { None };
             let frame = owner.as_ref().map(|(frame, _)| frame.clone()).unwrap_or_else(|| main_frame.clone());
             remember.entry(frame).or_default().push(json!({ "id": id, "role": checked_role, "name": checked_name, "selector": selector }));
-            refs.selectors.insert(id.clone(), RefTarget { selector: selector.clone(), role: role.clone(), name: entry.identity_name.clone(), frame: owner });
+            if fresh {
+                refs.selectors.insert(id.clone(), RefTarget { selector: selector.clone(), role: role.clone(), name: entry.identity_name.clone(), frame: owner, epoch });
+            }
         }
         refs.tab = Some(page.tab());
         refs.document = Some(document);
@@ -1069,9 +1076,13 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         // becomes the last outline shown instead, leaving the baseline (and aria refs) as they were.
         // A complete snapshot is what the document's refs are now; a partial or cut-short one only adds to them.
         let cut_short = capture.truncated || omitted > 0 || budget.skipped_items + budget.skipped_budget + budget.skipped_deadline > 0;
-        refs.remember_known(page.tab(), document, &rendered, !partial && !cut_short);
+        if fresh {
+            refs.remember_known(page.tab(), document, &rendered, !partial && !cut_short);
+        }
         let latest = Baseline { tab: page.tab(), document, signature, entries: rendered.clone() };
-        refs.latest = Some(latest.clone());
+        if fresh {
+            refs.latest = Some(latest.clone());
+        }
         let compatible_previous = if page_read {
             let shown = refs
                 .page_last
@@ -1079,22 +1090,37 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
                 .or(refs.baseline.as_ref())
                 .filter(|p| p.tab == page.tab() && p.document == document && crate::outline::same_view(&p.signature, &latest.signature))
                 .cloned();
-            refs.page_last = Some(latest);
+            if fresh {
+                refs.page_last = Some(latest);
+            }
             shown.filter(|_| options.page == PageRead::Changes)
         } else {
-            refs.aria = None;
-            if !settings.expand_navigation {
-                refs.baseline = Some(latest);
-                refs.page_last = None;
+            if fresh {
+                refs.aria = None;
+                if !settings.expand_navigation {
+                    refs.baseline = Some(latest);
+                    refs.page_last = None;
+                }
             }
             compatible_previous
         };
+        if fresh {
+            let _ = refs.commit_epoch(epoch);
+        }
         (rendered, lines, found, compatible_previous, use_diff, remember, merge)
     };
+    // Phase 1c: capture above is pure; this epoch commit is the only ref-registry write, after rendering.
+    // A failure used to be silently ignored; it now surfaces as a note so stale refs are not trusted quietly.
+    let mut refs_uncommitted = false;
     for (frame, list) in remember {
         let injected = list.iter().any(|r| r["selector"].as_str().map(|s| s.contains(" >> ")).unwrap_or(false));
-        // Phase 1c: capture above is pure; this commit is the only ref-registry write.
-        let _ = tokio::time::timeout(Duration::from_secs(2), page.call_value(&frame, "commitRefs", vec![v(list), v(merge)], injected)).await;
+        match tokio::time::timeout(Duration::from_secs(2), page.call_value(&frame, "commitRefs", vec![v(epoch), v(list), v(merge)], injected)).await {
+            Ok(Ok(_)) => {}
+            _ => refs_uncommitted = true,
+        }
+    }
+    if refs_uncommitted {
+        capture.notes.push("- ... the refs in this snapshot could not be remembered on the page (commitRefs failed); call snapshot again before acting on its refs".into());
     }
 
     if page_read {
@@ -1130,7 +1156,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
 
 /// Playwright's AI-mode aria snapshot with refs, iframe documents merged under their iframe nodes. Refs are shown
 /// as `a<n>` (`f<frame>a<n>` inside iframes) so they never collide with compact snapshot refs.
-async fn aria_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options) -> Result<String> {
+async fn aria_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options, epoch: u64) -> Result<String> {
     page.ensure_no_dialog().await?;
     if options.diff || options.delta {
         bail!("diff and delta work with the compact snapshot only; leave mode unset");
@@ -1180,8 +1206,12 @@ async fn aria_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
         rewritten.push_str(&frame_skip_note(frames.skipped_deadline, "snapshot deadline reached"));
     }
     {
+        // Phase 1c: a stale aria capture (a newer snapshot committed meanwhile) must not replace its refs.
         let mut refs = tab_state.refs.lock().unwrap();
-        refs.aria = Some(AriaRefs { tab: page.tab(), main_generation: page.frame(&main).map(|f| f.generation).unwrap_or(0), ids: aria_ref_ids(&rewritten) });
+        if epoch >= refs.epoch {
+            refs.aria = Some(AriaRefs { tab: page.tab(), main_generation: page.frame(&main).map(|f| f.generation).unwrap_or(0), ids: aria_ref_ids(&rewritten) });
+            refs.epoch = epoch;
+        }
     }
     let lines: Vec<String> = rewritten.lines().map(str::to_string).collect();
     let text = match &options.find {

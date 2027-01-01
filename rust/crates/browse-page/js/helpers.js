@@ -552,8 +552,16 @@
     // ref keeps meaning that element even when a lookalike is inserted before it. With merge (a find snapshot, which
     // shows part of the page), the refs it didn't show keep the elements they meant, never looked up again.
     // Phase 1c: the ref-registry commit boundary. Capture never writes the registry;
-    // only this commit (rendered refs, per frame) may. Epoch-keyed refs build on this seam.
-    commitRefs(refs, merge) { return this.rememberRefs(refs, merge) },
+    // only this commit (rendered refs, per frame) may. Commits carry a Rust-side snapshot
+    // epoch: an older epoch arriving after a newer one (concurrent snapshots finishing out
+    // of order) is dropped instead of overwriting the newer registry.
+    commitRefs(epoch, refs, merge) {
+      if (typeof epoch === "number") {
+        if (this.refEpoch != null && epoch < this.refEpoch) return 0
+        this.refEpoch = epoch
+      }
+      return this.rememberRefs(refs, merge)
+    },
     rememberRefs(refs, merge) {
       const kept = new Map()
       const keptRows = new Map()
@@ -1001,6 +1009,37 @@
       const label = hit && typeof hit.closest === "function" ? hit.closest("label") : null
       if (label && label.control && (label.control === target || label.control === element)) return "done"
       return result.hitTargetDescription
+    },
+    // Phase 2: one-eval action plan for an element: actionability states, the click point, its own-frame hit
+    // test and its box, replacing separate checkStates + clickPoint + hitTest round trips. `serial` keys the
+    // planned element (weakly) so verifyHit can re-hit-test the same element after the pointer move.
+    async planPoint(element, states, position) {
+      const none = { serial: 0, label: "", point: null, states: "notconnected", hit: null, rect: null }
+      if (!element?.isConnected) return none
+      const serial = (this.planSerial = (this.planSerial ?? 0) + 1)
+      const planned = (this.plannedPoints ??= new Map())
+      planned.set(serial, new WeakRef(element))
+      if (planned.size > 128) {
+        for (const [key, ref] of planned) if (!ref.deref()) planned.delete(key)
+      }
+      const state = states?.length ? await this.checkStates(element, states) : "ok"
+      const point = this.clickPoint(element, position ?? null)
+      return {
+        serial,
+        label: this.describe(element),
+        point,
+        states: state,
+        hit: point ? this.hitTest(element, point.x, point.y) : null,
+        rect: this.rect(element),
+      }
+    },
+    // Phase 2: re-hit-test the element a planPoint serial planned, at (x, y) in this frame. "done" when the
+    // element (or its label) would receive the point, else the covering element's description.
+    verifyHit(serial, x, y) {
+      const element = this.plannedPoints?.get(serial)?.deref()
+      if (!element?.isConnected) return { ok: false, top: "notconnected" }
+      const hit = this.hitTest(element, x, y)
+      return hit === "done" ? { ok: true, top: null } : { ok: false, top: hit }
     },
     // Where the iframe's content box starts in this document's viewport, and how much a CSS transform on the iframe
     // (or its ancestors) scales its content: a point at (x, y) in the frame is at (x * scaleX, y * scaleY) from there.
