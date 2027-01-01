@@ -545,90 +545,90 @@ async fn capture_frames<'a>(
         .filter(|(_, entry)| entry.iframe && entry.selector.is_some())
         .map(|(index, _)| index)
         .collect();
-    if eligible.is_empty() {
-        return frames;
-    }
     if depth > MAX_FRAME_DEPTH {
         for index in eligible {
             frames.insert(index, FrameNode::note(format!("content not captured (frames nested deeper than {MAX_FRAME_DEPTH})")));
         }
         return frames;
     }
-    if budget.frames == 0 {
-        budget.skipped_budget += eligible.len();
-        return frames;
-    }
-    if budget.items <= 0 {
-        budget.skipped_items += eligible.len();
-        return frames;
-    }
-    if ms_left(deadline) == 0 {
-        budget.skipped_deadline += eligible.len();
-        return frames;
-    }
-    // Cap attempts by the item budget as well as the frame budget: a frame that consumption would drop
-    // anyway (items already spent by earlier siblings) still paid first + content_frame + capture evals
-    // for nothing. Each consumed frame costs at least one item in the sequential accounting mirrored
-    // here, except zero-entry captures, which this can rarely under-attempt; excess frames are counted
-    // against whichever budget bound the attempts, as the sequential loop counted them.
-    let items_cap = budget.items.max(1) as usize;
-    let attempts = budget.frames.min(eligible.len()).min(items_cap);
-    let frames_bound = budget.frames <= items_cap;
-    budget.frames -= attempts;
-    if frames_bound {
-        budget.skipped_budget += eligible.len() - attempts;
-    } else {
-        budget.skipped_items += eligible.len() - attempts;
-    }
-    // Phase 3: capture sibling iframes in parallel under the shared snapshot deadline (sequential before,
-    // each with a sliced frame_timeout). Results are consumed in document order below, so the item/frame
-    // budget accounting and truncation notes stay deterministic; nested frames still recurse in order.
-    let jobs = eligible[..attempts].iter().map(|&index| async move {
-        let entry = &entries[index];
-        let selector = entry.selector.as_ref().expect("eligible entries have selectors");
-        let found = with_deadline(deadline, async {
-            let found = page.call_element_result(frame, "first", vec![v(selector)], selector.contains(" >> ")).await?;
-            match found {
-                ElementOr::Element(element) => page.content_frame(&element, Duration::from_millis(ms_left(deadline))).await,
-                ElementOr::Status(_) => bail!("gone"),
-            }
-        })
-        .await;
-        let Ok(child) = found else { return (index, None) };
-        let generation = page.frame(&child).map(|f| f.generation).unwrap_or(0);
-        let child_settings = settings.child(entry.depth);
-        let captured = with_deadline(deadline, async {
-            let value = page.call_value(&child, "capture", vec![v(child_settings.to_json())], false).await?;
-            serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"))
-        })
-        .await;
-        (index, Some((child, generation, child_settings, captured)))
-    });
-    let results = futures_util::future::join_all(jobs).await;
-    for (index, outcome) in results {
-        // Mirror the sequential loop: once items are spent, later frames are item-skipped sight unseen
-        // (no gone-frame note), whatever their parallel capture found.
+    // Phase 3: capture sibling iframes in parallel batches under the shared snapshot deadline.
+    // A frame's item cost is only known after capturing it (sequential accounting skipped later frames
+    // once earlier ones spent the item budget), so the first frame goes alone to observe its subtree
+    // cost; later batches are sized by the observed per-frame cost against the remaining item budget.
+    // Results are consumed in document order, keeping budget accounting and truncation notes
+    // deterministic; nested frames still recurse in order. Waste is bounded by one batch overshoot.
+    let mut cursor = 0usize;
+    let mut batch_size = 1usize;
+    while cursor < eligible.len() {
+        if budget.frames == 0 {
+            budget.skipped_budget += eligible.len() - cursor;
+            break;
+        }
         if budget.items <= 0 {
-            budget.skipped_items += 1;
-            continue;
+            budget.skipped_items += eligible.len() - cursor;
+            break;
         }
-        let Some((child, generation, child_settings, captured)) = outcome else {
-            frames.insert(index, FrameNode::note("content not captured (the iframe is gone or has no frame attached)".into()));
-            continue;
-        };
-        match captured {
-            Ok(capture) => {
-                budget.items = (budget.items - capture.entries.len() as i64).max(0);
-                let children = Box::pin(capture_frames(page, &child, &capture.entries, &child_settings, deadline, budget, depth + 1)).await;
-                frames.insert(index, FrameNode { frame: Some(child), capture, children, note: None, generation });
+        if ms_left(deadline) == 0 {
+            budget.skipped_deadline += eligible.len() - cursor;
+            break;
+        }
+        let batch = batch_size.min(eligible.len() - cursor).min(budget.frames);
+        let items_before = budget.items;
+        budget.frames -= batch;
+        let jobs = eligible[cursor..cursor + batch].iter().map(|&index| async move {
+            let entry = &entries[index];
+            let selector = entry.selector.as_ref().expect("eligible entries have selectors");
+            let found = with_deadline(deadline, async {
+                let found = page.call_element_result(frame, "first", vec![v(selector)], selector.contains(" >> ")).await?;
+                match found {
+                    ElementOr::Element(element) => page.content_frame(&element, Duration::from_millis(ms_left(deadline))).await,
+                    ElementOr::Status(_) => bail!("gone"),
+                }
+            })
+            .await;
+            let Ok(child) = found else { return (index, None) };
+            let generation = page.frame(&child).map(|f| f.generation).unwrap_or(0);
+            let child_settings = settings.child(entry.depth);
+            let captured = with_deadline(deadline, async {
+                let value = page.call_value(&child, "capture", vec![v(child_settings.to_json())], false).await?;
+                serde_json::from_value::<Capture>(value).map_err(|e| anyhow!("unexpected capture result: {e}"))
+            })
+            .await;
+            (index, Some((child, generation, child_settings, captured)))
+        });
+        let results = futures_util::future::join_all(jobs).await;
+        cursor += batch;
+        for (index, outcome) in results {
+            // Mirror the sequential loop: once items are spent, later frames are item-skipped sight unseen
+            // (no gone-frame note), whatever their parallel capture found.
+            if budget.items <= 0 {
+                budget.skipped_items += 1;
+                continue;
             }
-            Err(error) => {
-                frames.insert(
-                    index,
-                    FrameNode { frame: Some(child), capture: Capture::default(), children: HashMap::new(), note: Some(format!("content not captured ({})", frame_failure_note(&error.to_string()))), generation },
-                );
+            let Some((child, generation, child_settings, captured)) = outcome else {
+                frames.insert(index, FrameNode::note("content not captured (the iframe is gone or has no frame attached)".into()));
+                continue;
+            };
+            match captured {
+                Ok(capture) => {
+                    budget.items = (budget.items - capture.entries.len() as i64).max(0);
+                    let children = Box::pin(capture_frames(page, &child, &capture.entries, &child_settings, deadline, budget, depth + 1)).await;
+                    frames.insert(index, FrameNode { frame: Some(child), capture, children, note: None, generation });
+                }
+                Err(error) => {
+                    frames.insert(
+                        index,
+                        FrameNode { frame: Some(child), capture: Capture::default(), children: HashMap::new(), note: Some(format!("content not captured ({})", frame_failure_note(&error.to_string()))), generation },
+                    );
+                }
             }
         }
+        // Observed items per frame over this batch (its captures plus their subtrees), at least 1 so a
+        // batch of zero-entry frames still makes progress; the next batch spends the remaining item
+        // budget at that rate, at least one frame at a time.
+        let consumed = (items_before - budget.items).max(0) as usize;
+        let per_frame = (consumed.div_ceil(batch)).max(1);
+        batch_size = (budget.items.max(0) as usize / per_frame).max(1);
     }
     frames
 }
