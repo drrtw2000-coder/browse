@@ -566,9 +566,20 @@ async fn capture_frames<'a>(
         budget.skipped_deadline += eligible.len();
         return frames;
     }
-    let attempts = budget.frames.min(eligible.len());
+    // Cap attempts by the item budget as well as the frame budget: a frame that consumption would drop
+    // anyway (items already spent by earlier siblings) still paid first + content_frame + capture evals
+    // for nothing. Each consumed frame costs at least one item in the sequential accounting mirrored
+    // here, except zero-entry captures, which this can rarely under-attempt; excess frames are counted
+    // against whichever budget bound the attempts, as the sequential loop counted them.
+    let items_cap = budget.items.max(1) as usize;
+    let attempts = budget.frames.min(eligible.len()).min(items_cap);
+    let frames_bound = budget.frames <= items_cap;
     budget.frames -= attempts;
-    budget.skipped_budget += eligible.len() - attempts;
+    if frames_bound {
+        budget.skipped_budget += eligible.len() - attempts;
+    } else {
+        budget.skipped_items += eligible.len() - attempts;
+    }
     // Phase 3: capture sibling iframes in parallel under the shared snapshot deadline (sequential before,
     // each with a sliced frame_timeout). Results are consumed in document order below, so the item/frame
     // budget accounting and truncation notes stay deterministic; nested frames still recurse in order.
@@ -595,14 +606,16 @@ async fn capture_frames<'a>(
     });
     let results = futures_util::future::join_all(jobs).await;
     for (index, outcome) in results {
-        let Some((child, generation, child_settings, captured)) = outcome else {
-            frames.insert(index, FrameNode::note("content not captured (the iframe is gone or has no frame attached)".into()));
-            continue;
-        };
+        // Mirror the sequential loop: once items are spent, later frames are item-skipped sight unseen
+        // (no gone-frame note), whatever their parallel capture found.
         if budget.items <= 0 {
             budget.skipped_items += 1;
             continue;
         }
+        let Some((child, generation, child_settings, captured)) = outcome else {
+            frames.insert(index, FrameNode::note("content not captured (the iframe is gone or has no frame attached)".into()));
+            continue;
+        };
         match captured {
             Ok(capture) => {
                 budget.items = (budget.items - capture.entries.len() as i64).max(0);
