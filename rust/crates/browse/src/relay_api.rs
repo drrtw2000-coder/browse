@@ -1,6 +1,8 @@
 //! The pieces of browse-relay this binary uses outside the relay process, resolved for this environment.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 pub use browse_relay::paths::Paths;
 pub use browse_relay::protocol::DEFAULT_PORT;
@@ -29,10 +31,32 @@ pub fn endpoint() -> String {
     format!("http://127.0.0.1:{}", port())
 }
 
-/// This install's relay token, created on first use.
+/// This install's relay token, created on first use. Cached by (path, mtime, len): a rewritten
+/// token file (rotation/revocation) changes mtime and reloads; a deleted one fails the stat and
+/// goes through the creating path, exactly as an uncached read would.
+static TOKEN_CACHE: Mutex<Option<(PathBuf, SystemTime, u64, String)>> = Mutex::new(None);
+
 pub fn token() -> Option<String> {
+    let file = paths().relay_token();
+    if let Ok(meta) = std::fs::metadata(&file) {
+        if let Ok(modified) = meta.modified() {
+            let cache = TOKEN_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_file, cached_modified, cached_len, cached_token)) = cache.as_ref() {
+                if cached_file == &file && *cached_modified == modified && *cached_len == meta.len() {
+                    return Some(cached_token.clone());
+                }
+            }
+        }
+    }
     browse_core::perf::inc_proxy_token_load();
-    browse_relay::secrets::relay_token(&paths()).ok()
+    let token = browse_relay::secrets::relay_token(&paths()).ok()?;
+    if let Ok(meta) = std::fs::metadata(&file) {
+        if let Ok(modified) = meta.modified() {
+            let mut cache = TOKEN_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *cache = Some((file, modified, meta.len(), token.clone()));
+        }
+    }
+    Some(token)
 }
 
 pub fn browse_files() -> [PathBuf; 4] {

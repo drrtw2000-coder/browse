@@ -1,6 +1,7 @@
 //! Talking to the local relay, and starting it when nothing is listening (cli/src/relay/lifecycle.ts).
 
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -77,14 +78,40 @@ pub fn blocked(probe: &Probe) -> Option<&str> {
     }
 }
 
+/// Phase 5a: the last probed /version per endpoint. Warm ensure() calls skip the probe entirely;
+/// any send failure in `authorized` invalidates it before re-ensuring, and an endpoint change
+/// (relay.json moved) misses the cache key and re-probes.
+static ENSURE_CACHE: Mutex<Option<(String, Value)>> = Mutex::new(None);
+
+fn ensure_cached(endpoint: &str) -> Option<Value> {
+    let cache = ENSURE_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.as_ref().filter(|(cached, _)| cached == endpoint).map(|(_, version)| version.clone())
+}
+
+fn ensure_store(endpoint: &str, version: &Value) {
+    let mut cache = ENSURE_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *cache = Some((endpoint.to_string(), version.clone()));
+}
+
+pub(crate) fn invalidate_ensure_cache() {
+    let mut cache = ENSURE_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *cache = None;
+}
+
 /// The running relay's /version, starting one when none is listening.
 pub fn ensure() -> anyhow::Result<Value> {
     browse_core::perf::inc_proxy_ensure();
+    if let Some(version) = ensure_cached(&relay_api::endpoint()) {
+        return Ok(version);
+    }
     let (endpoint, found) = probe_endpoint();
     match found {
         // A relay of the TypeScript browse can't serve this build: hand over to this one.
         Probe::Running(version) if crate::legacy::is_legacy(&version) => crate::legacy::stop(&endpoint, &version, false)?,
-        Probe::Running(version) => return Ok(version),
+        Probe::Running(version) => {
+            ensure_store(&endpoint, &version);
+            return Ok(version);
+        }
         // Another program's server on the default port: a relay that may choose its port takes a free fallback one.
         Probe::Foreign(message) if browse_relay::port::pinned() => bail!(message),
         Probe::Foreign(_) | Probe::Absent => {}
@@ -96,7 +123,10 @@ pub fn ensure() -> anyhow::Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         match probe() {
-            Probe::Running(version) => return Ok(version),
+            Probe::Running(version) => {
+                ensure_store(&relay_api::endpoint(), &version);
+                return Ok(version);
+            }
             Probe::Foreign(message) if Instant::now() > deadline => bail!(message),
             _ if Instant::now() > deadline => bail!("browse relay did not start at {}", relay_api::endpoint()),
             _ => std::thread::sleep(Duration::from_millis(50)),
@@ -365,11 +395,13 @@ fn authorized(method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u
         let response = match send(method, path, extra, body, timeout) {
             Err(http::Error::Unreachable(_)) if !retried => {
                 retried = true;
+                invalidate_ensure_cache();
                 ensure()?;
                 continue;
             }
             Err(http::Error::Io(_)) if !retried && method == "GET" => {
                 retried = true;
+                invalidate_ensure_cache();
                 ensure()?;
                 continue;
             }
@@ -381,6 +413,7 @@ fn authorized(method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u
         if waiting && restarting < 30 {
             restarting += 1;
             std::thread::sleep(Duration::from_millis(100));
+            invalidate_ensure_cache();
             ensure()?;
             continue;
         }

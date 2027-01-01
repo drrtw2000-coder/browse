@@ -1093,7 +1093,8 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
     };
     for (frame, list) in remember {
         let injected = list.iter().any(|r| r["selector"].as_str().map(|s| s.contains(" >> ")).unwrap_or(false));
-        let _ = tokio::time::timeout(Duration::from_secs(2), page.call_value(&frame, "rememberRefs", vec![v(list), v(merge)], injected)).await;
+        // Phase 1c: capture above is pure; this commit is the only ref-registry write.
+        let _ = tokio::time::timeout(Duration::from_secs(2), page.call_value(&frame, "commitRefs", vec![v(list), v(merge)], injected)).await;
     }
 
     if page_read {

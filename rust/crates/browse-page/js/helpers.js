@@ -551,6 +551,9 @@
     // Remembers the element behind each ref of a snapshot (weakly, in this world only, invisible to the page), so a
     // ref keeps meaning that element even when a lookalike is inserted before it. With merge (a find snapshot, which
     // shows part of the page), the refs it didn't show keep the elements they meant, never looked up again.
+    // Phase 1c: the ref-registry commit boundary. Capture never writes the registry;
+    // only this commit (rendered refs, per frame) may. Epoch-keyed refs build on this seam.
+    commitRefs(refs, merge) { return this.rememberRefs(refs, merge) },
     rememberRefs(refs, merge) {
       const kept = new Map()
       const keptRows = new Map()
