@@ -20,6 +20,7 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
@@ -794,6 +795,80 @@ tokio::task_local! {
     pub static CLIENT: Option<u32>;
 }
 
+/// Phase 1a tab lanes (god-level fixing plan §3): same-tab calls serialize as transactions
+/// while other tabs proceed. Off unless OPENCODE_BROWSER_LANES=1|v1; never acquired for
+/// dialog/handoff/demonstrate (they answer/wait on the user, not the page).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneMode {
+    Read,
+    Write,
+    Exempt,
+}
+
+enum LaneGuard {
+    Read(OwnedRwLockReadGuard<()>),
+    Write(OwnedRwLockWriteGuard<()>),
+}
+
+fn lanes_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| matches!(std::env::var("OPENCODE_BROWSER_LANES"), Ok(v) if v == "1" || v.eq_ignore_ascii_case("v1")))
+}
+
+fn lane_mode(tool: &str, arguments: &Value) -> LaneMode {
+    match tool {
+        "dialog" | "handoff" | "demonstrate" => LaneMode::Exempt,
+        // Snapshot stays Write until refs v2 makes capture pure (Phase 1c).
+        "wait_for" | "screenshot" | "find" | "status" => LaneMode::Read,
+        "tabs" => match arguments.get("action").and_then(Value::as_str) {
+            Some("list") | Some("get") => LaneMode::Read,
+            _ => LaneMode::Write,
+        },
+        _ => LaneMode::Write,
+    }
+}
+
+/// Tabs a call lanes on: its `tab` plus any `tabs` list, ascending and deduplicated (the lock order).
+fn lane_tabs(arguments: &Value) -> Vec<i64> {
+    let mut tabs: Vec<i64> = Vec::new();
+    if let Some(tab) = arguments.get("tab").and_then(Value::as_i64) {
+        tabs.push(tab);
+    }
+    if let Some(list) = arguments.get("tabs").and_then(Value::as_array) {
+        for value in list {
+            if let Some(tab) = value.as_i64() {
+                tabs.push(tab);
+            }
+        }
+    }
+    tabs.sort_unstable();
+    tabs.dedup();
+    tabs
+}
+
+async fn acquire_lanes(relay: &Arc<Relay>, tool: &str, tabs: &[i64], mode: LaneMode) -> Vec<LaneGuard> {
+    let started = Instant::now();
+    let mut guards = Vec::with_capacity(tabs.len());
+    for &tab in tabs {
+        let lane = {
+            let mut lanes = relay.lanes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            lanes.entry(tab).or_insert_with(|| Arc::new(tokio::sync::RwLock::new(()))).clone()
+        };
+        guards.push(match mode {
+            LaneMode::Read => LaneGuard::Read(lane.read_owned().await),
+            LaneMode::Write => LaneGuard::Write(lane.write_owned().await),
+            LaneMode::Exempt => unreachable!("exempt tools never acquire lanes"),
+        });
+    }
+    let waited_ms = started.elapsed().as_millis() as u64;
+    if waited_ms >= 100 {
+        if let Some(tab) = tabs.first() {
+            rlog!("tool.lane_wait", tool = tool.to_string(), tabId = *tab, ms = waited_ms);
+        }
+    }
+    guards
+}
+
 /// Phase 0 perf line (env-gated): one cumulative-counter snapshot on stderr per completed call,
 /// parsed by the stress/perf harness (which turns successive snapshots into section deltas).
 fn perf_log(tool: &str, tab: Option<i64>, ms: u64) {
@@ -942,6 +1017,17 @@ pub async fn call_tool_as(relay: &Arc<Relay>, caller: Caller, request: ToolCallR
         {
             entry.tab = resolved_tab;
         }
+        // Phase 1a lanes: hold the tab lane(s) across the tool run so same-tab work
+        // serializes as a transaction while other tabs proceed. `execute` host calls
+        // bypass serve.rs (they invoke tools directly), so inner calls are not yet
+        // lane-acquired; the outer execute call lanes on its starting tab only.
+        let lane_tabs = lane_tabs(&arguments);
+        let lane_mode = lane_mode(&task_name, &arguments);
+        let _lane_guards = if lanes_enabled() && lane_mode != LaneMode::Exempt && !lane_tabs.is_empty() {
+            acquire_lanes(&task_relay, &task_name, &lane_tabs, lane_mode).await
+        } else {
+            Vec::new()
+        };
         CallOutcome::Ran(tool.call(context, arguments).await)
     }))));
     let abort = task.abort_handle();

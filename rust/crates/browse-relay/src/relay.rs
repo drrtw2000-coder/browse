@@ -718,6 +718,8 @@ pub struct Relay {
     pub stopping: AtomicBool,
     pub stopped: Notify,
     pub tools: RwLock<Vec<Arc<dyn Tool>>>,
+    /// Phase 1a tab lanes (OPENCODE_BROWSER_LANES=v1): per-relay-tab RwLock acquired in serve.rs.
+    pub lanes: Mutex<HashMap<i64, Arc<tokio::sync::RwLock<()>>>>,
     pub next_call: AtomicU64,
     pub ready: AtomicBool,
     /// Who holds `state`, for the watchdog.
@@ -840,6 +842,7 @@ impl Relay {
             stopping: AtomicBool::new(false),
             stopped: Notify::new(),
             tools: RwLock::new(Vec::new()),
+            lanes: Mutex::new(HashMap::new()),
             next_call: AtomicU64::new(1),
             ready: AtomicBool::new(false),
             holder: Mutex::new(None),
