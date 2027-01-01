@@ -96,6 +96,9 @@ fn ensure_store(endpoint: &str, version: &Value) {
 pub(crate) fn invalidate_ensure_cache() {
     let mut cache = ENSURE_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     *cache = None;
+    drop(cache);
+    // Phase 5b: a relay restart also orphans pooled keep-alive connections; drop them with the version cache.
+    http::invalidate_pool();
 }
 
 /// The running relay's /version, starting one when none is listening.
