@@ -248,7 +248,7 @@ const sections: Record<(typeof SECTIONS)[number], (stack: Stack, m: Metrics) => 
   },
   /** Snapshot cost and output size per page shape (chars/items are the token-economics signal). */
   async snapshot(stack, m) {
-    for (const pg of ["simple", "complex", "dense", "iframe-heavy"]) {
+    for (const pg of ["simple", "complex", "dense", "iframe-heavy", "nested-iframes"]) {
       const tab = await newTab(stack, stack.url(`/perf/${pg}`))
       await stack.call("snapshot", { tab }) // warm helpers/world
       const before = stack.perfCounters()
@@ -265,6 +265,24 @@ const sections: Record<(typeof SECTIONS)[number], (stack: Stack, m: Metrics) => 
       m[`snapshot.${pg}.p50`] = median(times)
       m[`snapshot.${pg}.chars`] = chars
       m[`snapshot.${pg}.items`] = items
+      // Aria path on the frame-heavy shapes: its parallel capture is otherwise unmeasured by this harness.
+      if (pg === "iframe-heavy" || pg === "nested-iframes") {
+        await stack.call("snapshot", { tab, mode: "aria" }) // warm aria helpers/worlds
+        const ariaBefore = stack.perfCounters()
+        const ariaTimes: number[] = []
+        let ariaChars = 0, ariaItems = 0
+        for (let i = 0; i < n; i++) {
+          const snap = await stack.call("snapshot", { tab, mode: "aria" })
+          if (!snap.ok) throw new Error(`snapshot ${pg} aria: ${snap.text.slice(0, 200)}`)
+          ariaTimes.push(snap.ms)
+          ariaChars = snap.text.length
+          ariaItems = (snap.text.match(/\[ref=/g) ?? []).length
+        }
+        recordPerf(m, `snapshot.${pg}.ariaCounters`, perfDelta(ariaBefore, stack.perfCounters()))
+        m[`snapshot.${pg}.ariaP50`] = median(ariaTimes)
+        m[`snapshot.${pg}.ariaChars`] = ariaChars
+        m[`snapshot.${pg}.ariaItems`] = ariaItems
+      }
       await closeTab(stack, tab)
     }
   },

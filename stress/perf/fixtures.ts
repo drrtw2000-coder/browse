@@ -34,6 +34,11 @@ const framePage = (i: number) => page(`frame ${i}`, `<h2>Frame ${i}</h2>${Array.
 
 const iframeHeavy = page("iframes", `<h1>Frames</h1>${Array.from({ length: 8 }, (_, i) => `<iframe src="/perf/frame?i=${i}" title="frame ${i}"></iframe>`).join("")}`)
 
+/** Iframes inside iframes: a middle frame with its own controls plus a leaf iframe (nested budget/ordering coverage). */
+const nestedFramePage = (i: number) => page(`nested frame ${i}`, `<h2>Nested ${i}</h2>${Array.from({ length: 5 }, (_, j) => `<button>Nested${i} Item ${j}</button>`).join("")}<iframe src="/perf/frame?i=${100 + i}" title="leaf ${i}"></iframe>`)
+
+const nestedIframes = page("nested iframes", `<h1>Nested Frames</h1>${Array.from({ length: 3 }, (_, i) => `<iframe src="/perf/nested-frame?i=${i}" title="nested ${i}"></iframe>`).join("")}`)
+
 const popup = page("popup", `<h1>Popup</h1><button id=open onclick="window.open('/perf/simple','_blank')">Open popup</button><div id=out></div>`)
 
 /** A page that mutates its DOM every 10 ms, to stress settle/wait paths. */
@@ -66,6 +71,8 @@ export async function startFixtures(): Promise<Fixtures> {
       case "/perf/complex": return send(complexPage)
       case "/perf/dense": return send(densePage)
       case "/perf/iframe-heavy": return send(iframeHeavy)
+      case "/perf/nested-iframes": return send(nestedIframes)
+      case "/perf/nested-frame": return send(nestedFramePage(Number(url.searchParams.get("i") ?? 0)))
       case "/perf/frame": return send(framePage(Number(url.searchParams.get("i") ?? 0)))
       case "/perf/popup": return send(popup)
       case "/perf/chatty": return send(chatty)

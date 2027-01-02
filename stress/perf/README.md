@@ -15,7 +15,7 @@ Sections: `core` (navigate → snapshot → fill → click → snapshot on a sim
 `first` (first snapshot after navigate, and whether late-fetched content made it in), `tabs` (new-tab navigate), `eval`
 and `scale` (N agents looping at once for N = 1, 4, 16, 32: loops/s, loop p50/p95/p99, relay CPU, errors, timeouts) —
 the default set. Phase 0 sections (opt in with `--sections`): `proxy` (the shipped stdio MCP path end-to-end),
-`human` (the humanInput-on loop), `contention` (cross-tab parallelism shape at N = 1, 4, 16), `snapshot`
+`human` (the humanInput-on loop), `contention` (cross-tab parallelism shape at N = 1, 4, 16), `snapshot` (per-shape chars/items/counters, plus the aria path on the iframe shapes and a nested-iframes shape)
 (chars/items/counters per page shape, incl. dense and iframe-heavy fixtures) and `waits` (self-clearing challenge,
 popup tab, mutation-stream settle, slow third-party script).
 
