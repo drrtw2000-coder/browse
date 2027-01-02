@@ -19,6 +19,7 @@ mod diff;
 mod modes;
 
 pub(crate) use diff::diff_lines;
+use diff::table_header;
 #[cfg(test)]
 use diff::{DiffOp, diff_entries, format_diff_line};
 
@@ -1024,6 +1025,13 @@ pub async fn snapshot_outcome(page: &Arc<TabPage>, tab_state: &PageTab, options:
         }
         for entry in &rendered {
             let (Some(id), Some(selector), Some(role)) = (&entry.ref_id, &entry.selector, &entry.role) else { continue };
+            // Page reads (pageInResults) show the page but never re-bind a ref an earlier snapshot gave: the
+            // element, row and lookalike memory stays as that snapshot left it, so a read cannot revive a
+            // stale ref (a reused row or a removed lookalike) by rewriting what the page remembers. Only
+            // refs for elements that had none are remembered by a read.
+            if page_read && merge && refs.selectors.contains_key(id) {
+                continue;
+            }
             let owner = match &entry.frame_key {
                 Some(key) => frame_objects.get(key).cloned(),
                 None => root_owner.clone(),

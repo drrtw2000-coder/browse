@@ -2,6 +2,7 @@
 //! compact capture. Split out of `snapshot.rs`, which sits at its file-size ceiling.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};

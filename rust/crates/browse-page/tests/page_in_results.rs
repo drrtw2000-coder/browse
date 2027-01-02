@@ -1,5 +1,5 @@
-//! The Labs feature "Page with action results" against a real headless Chromium (skipped when none is installed;
-//! set BROWSE_TEST_CHROME).
+//! Page reads in action results (graduated from Labs) against a real headless Chromium (skipped when none is
+//! installed; set BROWSE_TEST_CHROME).
 
 mod support;
 
@@ -21,19 +21,6 @@ fn ref_of(text: &str, needle: &str) -> String {
 
 fn page_of(result: &Value) -> &str {
     result["page"].as_str().unwrap_or_else(|| panic!("no page in {result}"))
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn results_carry_no_page_with_the_lab_off() {
-    let Some(h) = Harness::start(false).await else {
-        eprintln!("no Chromium found; skipping");
-        return;
-    };
-    let url = h.server.page("/page-off", PAGE);
-    let opened = h.json("navigate", json!({ "url": url })).await;
-    assert!(opened.get("page").is_none(), "{opened}");
-    let error = h.err("click", json!({ "selector": "#nope", "timeout": 300 })).await;
-    assert!(!error.contains("The page now"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

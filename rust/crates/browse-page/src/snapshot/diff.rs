@@ -106,7 +106,7 @@ pub(crate) fn diff_lines(previous: &[RenderedEntry], current: &[RenderedEntry]) 
 }
 
 /// For a table row line, the line of its table's first row: the header row, whose cells name the row's values.
-fn table_header(lines: &[String], index: usize) -> Option<usize> {
+pub(super) fn table_header(lines: &[String], index: usize) -> Option<usize> {
     let indent = |line: &str| line.len() - line.trim_start().len();
     let line = &lines[index];
     if !line.trim_start().starts_with("- row \"") {

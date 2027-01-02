@@ -83,7 +83,7 @@ async fn snapshot_click_fill_and_refs() {
     let missing = h.err("click", json!({ "selector": "internal:role=textbox[name=/Emial/i]", "timeout": 300 })).await;
     assert!(missing.contains(&format!("Closest elements in the page:\n  - textbox \"Email\" [ref={email}]")), "{missing}");
     let missing = h.err("click", json!({ "selector": "role=slider", "timeout": 300 })).await;
-    assert!(missing.ends_with("The page has no slider."), "{missing}");
+    assert!(missing.contains("No element matches selector \"role=slider\" (waited 300 ms).\nThe page has no slider."), "{missing}");
     let missing = h.err("click", json!({ "selector": "role=link[name=\"Sav\"]", "timeout": 300 })).await;
     assert!(missing.contains("Closest elements in the page:\n  - link \"Next page\""), "{missing}");
     let missing = h.err("click", json!({ "selector": "role=menuitem[name=\"Sav\"]", "timeout": 300 })).await;
@@ -95,7 +95,9 @@ async fn snapshot_click_fill_and_refs() {
     assert_eq!(result["navigated"], true, "{result}");
     assert_eq!(result["title"], "Next");
     let stale = h.err("click", json!({ "ref": save })).await;
-    assert!(stale.contains("stale"), "{stale}");
+    // The navigation's page read replaced the document's refs, so the old ref is unknown (or stale where no
+    // page read happened, e.g. a tab the page read skips).
+    assert!(stale.contains("stale") || stale.contains("Unknown snapshot ref"), "{stale}");
 
     let back = h.json("navigate", json!({ "action": "back" })).await;
     assert!(back["url"].as_str().unwrap().ends_with("/form"), "{back}");

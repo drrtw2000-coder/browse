@@ -6,13 +6,12 @@ pub const LAB_HOLD: &str = "hold";
 pub const LAB_STALE_SNAPSHOT: &str = "staleSnapshot";
 pub const LAB_RESTRICT_TABS: &str = "restrictTabs";
 pub const LAB_INPUT_FRAME: &str = "inputFrame";
-pub const LAB_PAGE_IN_RESULTS: &str = "pageInResults";
 pub const LAB_KEY_LAYOUTS: &str = "keyLayouts";
 pub const LAB_SHIFT_ENTER: &str = "shiftEnter";
 pub const LAB_COPY_PROMPT: &str = "copyPrompt";
 pub const LAB_GROUPS_AT_END: &str = "groupsAtEnd";
 
-pub const LABS: [&str; 8] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame", "pageInResults", "keyLayouts", "shiftEnter"];
+pub const LABS: [&str; 7] = ["pdf", "hold", "staleSnapshot", "restrictTabs", "inputFrame", "keyLayouts", "shiftEnter"];
 pub const LAB_TOOLS: &[(&str, &str)] = &[("pdf", "pdf")];
 pub const LAB_ARGS: [(&str, &str, &str); 8] = [
     ("click", "hold", "hold"),
