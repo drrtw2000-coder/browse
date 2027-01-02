@@ -42,6 +42,7 @@ Let the user's AI coding agent (through browse running on their computer) use th
 - `contextMenus` (optional): Only if the user turns on "Copy setup prompt from the toolbar menu" in browse's settings: add one item, "Copy agent setup prompt", to the toolbar button's right-click menu.
 - `offscreen` (optional): Asked for with it. The service worker can't reach the clipboard, so a hidden page of the extension opens for a moment to copy the prompt when the user picks that item.
 - `clipboardWrite` (optional): Asked for with it. Copy that fixed setup prompt when the user picks the item. The clipboard is never read.
+- `declarativeNetRequest` (optional): Only if the user turns on "Block analytics and ad trackers" in browse's settings: block requests to a fixed list of common analytics and advertising domains, so pages finish loading sooner for agents. Asked for when the feature turns on and given back when it turns off; no request or domain is sent anywhere.
 - Host permission `<all_urls>`: Agents work on whatever site the user asks for, and the page shows a card when an agent waits for the user there.
 
 **Remote code:** No. All extension code ships in the package.

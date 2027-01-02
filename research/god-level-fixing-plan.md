@@ -352,6 +352,7 @@ verify tab-scoping support in target Chrome, else browser-wide + explicit settin
 toggle, default off; (2) challenge-critical scripts must be excluded (detection depends
 on them loading). `Fetch` mock, if ever, is an explicit per-call tool built on (1)'s
 data. Gate: `/slow-third-party` fixture win + breakage sample set clean.
+**Status:** mechanism landed — lab `netBlock` (extension scope, default off), bundled ruleset `noise` (8 tracker domains), optional `declarativeNetRequest` permission requested on enable and returned on disable; browser-wide while on (DNR has no per-tab scoping, the plan's fallback). Promotion gate still needs local measurement (tracker-heavy page load/settle with the lab on vs off) + a breakage pass.
 
 ### 9.3 Offscreen WS — rejected unless evidence flips
 `offscreen` is used solely for clipboard (`setup-prompt-menu.ts:43`, optional perm

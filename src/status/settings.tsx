@@ -23,7 +23,9 @@ import {
   HUMAN_INPUT_KEY,
   IDLE_MINUTES_KEY,
   LABS_COPY_PROMPT_KEY,
+  LABS_NET_BLOCK_KEY,
   MUTE_TABS_KEY,
+  NET_BLOCK_PERMISSIONS,
   SETUP_PROMPT_PERMISSIONS,
   agentGroupCollapse,
   agentGrouping,
@@ -367,6 +369,8 @@ function LabRow(props: { lab: Lab; fixedBy?: string }) {
     // Asked first thing, while the click still counts as the user's; without the permissions it stays off.
     if (on && props.lab.key === LABS_COPY_PROMPT_KEY && !(await chrome.permissions.request(SETUP_PROMPT_PERMISSIONS).catch(() => false)))
       return void showToast({ title: "Not turned on", description: "browse needs that permission to copy the prompt." })
+    if (on && props.lab.key === LABS_NET_BLOCK_KEY && !(await chrome.permissions.request(NET_BLOCK_PERMISSIONS).catch(() => false)))
+      return void showToast({ title: "Not turned on", description: "browse needs that permission to block trackers." })
     setValue(on ? "on" : "off")
   }
   return (

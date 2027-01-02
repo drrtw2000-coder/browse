@@ -69,6 +69,13 @@
       "scope": "extension",
       "label": "Agent tab groups at the end",
       "description": "Experimental. Keeps agent tab groups at the end of the tab strip, after your own tabs, instead of at the start. Groups that are already open move when you turn it on or off."
+    },
+    {
+      "id": "netBlock",
+      "key": "labsNetBlock",
+      "scope": "extension",
+      "label": "Block analytics and ad trackers",
+      "description": "Experimental. When on, browse blocks requests to common analytics and ad trackers (Google Tag Manager and Analytics, DoubleClick, the Facebook pixel, and similar) in every tab, so pages often finish loading sooner. It applies browser-wide while on, and a site that expects one of those requests may misbehave; turn it off if a page stops working."
     }
   ],
   "gates": {

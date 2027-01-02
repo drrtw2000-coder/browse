@@ -11,6 +11,7 @@ export const labs = [
   { id: "shiftEnter", key: "labsShiftEnter", scope: "relay", label: "Shift+Enter for new lines", description: "Experimental. Agents can ask to type each line break as Shift+Enter instead of Enter, so a message with several lines or paragraphs goes into a web chat as one draft instead of being sent at the first line." },
   { id: "copyPrompt", key: "labsCopyPrompt", scope: "extension", label: "Copy setup prompt from the toolbar menu", description: "Experimental. Adds “Copy agent setup prompt” to the menu you get by right-clicking the browse button, to set up another agent on this computer. Your browser asks to let browse change what you copy and paste; browse only uses that to copy the prompt." },
   { id: "groupsAtEnd", key: "labsGroupsAtEnd", scope: "extension", label: "Agent tab groups at the end", description: "Experimental. Keeps agent tab groups at the end of the tab strip, after your own tabs, instead of at the start. Groups that are already open move when you turn it on or off." },
+  { id: "netBlock", key: "labsNetBlock", scope: "extension", label: "Block analytics and ad trackers", description: "Experimental. When on, browse blocks requests to common analytics and ad trackers (Google Tag Manager and Analytics, DoubleClick, the Facebook pixel, and similar) in every tab, so pages often finish loading sooner. It applies browser-wide while on, and a site that expects one of those requests may misbehave; turn it off if a page stops working." },
 ] as const
 
 export type Lab = (typeof labs)[number]

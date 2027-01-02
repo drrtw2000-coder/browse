@@ -40,9 +40,13 @@
   "optional_permissions": [
     "clipboardWrite",
     "contextMenus",
+    "declarativeNetRequest",
     "offscreen"
   ],
   "host_permissions": [
     "<all_urls>"
-  ]
+  ],
+  "declarative_net_request": {
+    "rule_resources": [{ "id": "noise", "enabled": false, "path": "rules/noise-block.json" }]
+  }
 }

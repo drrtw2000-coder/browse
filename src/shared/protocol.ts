@@ -271,6 +271,12 @@ export const SETUP_PROMPT_PERMISSIONS: { permissions: ("contextMenus" | "offscre
 export const COPY_SETUP_PROMPT = "opencode-browser.copy-setup-prompt"
 /** browse Labs: agent tab groups sit at the end of the tab strip instead of the start. Only the extension uses it. */
 export const LABS_GROUPS_AT_END_KEY = labs.find((lab): lab is Extract<Lab, { id: "groupsAtEnd" }> => lab.id === "groupsAtEnd")!.key
+/** browse Labs: block common analytics/ad trackers browser-wide. Only the extension uses it. */
+export const LABS_NET_BLOCK_KEY = labs.find((lab): lab is Extract<Lab, { id: "netBlock" }> => lab.id === "netBlock")!.key
+/** The permission the tracker-blocking lab needs; asked for when the user turns it on, given back when it's off. */
+export const NET_BLOCK_PERMISSIONS: { permissions: ("declarativeNetRequest")[] } = { permissions: ["declarativeNetRequest"] }
+/** The bundled ruleset the tracker-blocking lab enables, by its manifest id. */
+export const NET_BLOCK_RULESET_ID = "noise"
 export type LabToggle = "on" | "off"
 export const labToggle = (value: unknown): LabToggle => (value === "on" ? "on" : "off")
 
