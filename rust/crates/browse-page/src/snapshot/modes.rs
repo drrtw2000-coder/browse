@@ -122,22 +122,31 @@ pub(super) fn outline_filter(entries: Vec<RenderedEntry>) -> (Vec<RenderedEntry>
     (out, omitted_items, omitted_chars)
 }
 
-/// A region entry's priority tier: 0 interactive (has a selector, so a ref), 1 structural, 2 the rest.
+/// A region entry's priority tier: on-screen interactive first, then on-screen structural, then the rest
+/// on screen, then the same three off screen. Interactive means a selector (so a ref) or a dialog role;
+/// structural means headings, landmarks and containers. Entries from a capture without viewport tagging
+/// are all off screen, which degrades the tiers to interactive/structural/rest.
 fn region_tier(entry: &RenderedEntry) -> u8 {
-    if entry.selector.is_some() {
-        return 0;
-    }
-    match entry.role.as_deref() {
-        Some("dialog" | "alertdialog" | "alert") => 0,
-        Some("heading" | "navigation" | "main" | "banner" | "contentinfo" | "complementary" | "region" | "search" | "form" | "list" | "table" | "listbox" | "menu" | "tree" | "img") => 1,
-        _ => 2,
+    let interactive = entry.selector.is_some() || matches!(entry.role.as_deref(), Some("dialog" | "alertdialog" | "alert"));
+    let structural = matches!(
+        entry.role.as_deref(),
+        Some("heading" | "navigation" | "main" | "banner" | "contentinfo" | "complementary" | "region" | "search" | "form" | "list" | "table" | "listbox" | "menu" | "tree" | "img")
+    );
+    match (entry.in_viewport, interactive, structural) {
+        (true, true, _) => 0,
+        (true, false, true) => 1,
+        (true, false, false) => 2,
+        (false, true, _) => 3,
+        (false, false, true) => 4,
+        (false, false, false) => 5,
     }
 }
 
-/// Region view (Phase 4): over the whole candidate pool, keep interactive entries first, then structural
-/// ones, then the rest (each tier in document order) up to `cap` lines. Notes stay in place and never count
-/// toward the cap. Viewport tagging would need new capture data; priority here is role-based, the same
-/// signal the capture's own priority uses. Returns kept entries and the omitted count/chars.
+/// Region view (Phase 4): over the whole candidate pool, keep entries by viewport-then-role tier (see
+/// `region_tier`, each tier in document order) up to `cap` lines. Notes stay in place and never count
+/// toward the cap. Viewport flags are frame-local: a child frame's entries are tagged against that
+/// frame's own viewport, so an off-screen iframe's content still reads as on screen. Returns kept
+/// entries and the omitted count/chars.
 pub(super) fn region_select(entries: Vec<RenderedEntry>, cap: i64) -> (Vec<RenderedEntry>, usize, usize) {
     let cap = cap.max(0) as usize;
     let real: Vec<usize> = entries.iter().enumerate().filter(|(_, entry)| entry.role.is_some()).map(|(index, _)| index).collect();

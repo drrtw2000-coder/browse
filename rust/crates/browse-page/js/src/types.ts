@@ -16,6 +16,8 @@ export type SnapshotEntry = {
   readonly iframe?: boolean
   /** The capture root, rendered as an entry of its own; its descendants sit at least one level below it. */
   readonly root?: boolean
+  /** The element intersects the capture viewport; set only when the caller asked for viewport tagging (region). */
+  readonly inViewport?: boolean
   readonly priority: number
 }
 
@@ -42,6 +44,8 @@ export type SnapshotCaptureSettings = {
    * its geometry reads when it has some. The document a snapshot targets, a `within` frame included, keeps its notes.
    */
   readonly discardNotes?: boolean
+  /** Tag each entry with whether its element intersects the viewport, for the caller's region selection. */
+  readonly viewportTagging?: boolean
 }
 
 export type SnapshotCaptureResult = {

@@ -892,7 +892,7 @@ const captureSnapshotInBrowser = (
     return 2
   }
 
-  type PendingEntry = BrowserEntry & { readonly interactiveElement?: Element; readonly frameElement?: Element }
+  type PendingEntry = BrowserEntry & { readonly interactiveElement?: Element; readonly frameElement?: Element; readonly element?: Element }
   const entries: PendingEntry[] = []
   let truncated = false
   const add = (entry: PendingEntry): boolean => {
@@ -1069,6 +1069,7 @@ const captureSnapshotInBrowser = (
               ...(parentKeys.length > 0 ? { parentKeys } : {}),
               role: "navigation",
               name: truncate(labelledName(navigation), 100) || "Navigation",
+              element: navigation,
               details: `${count} ${count === 1 ? "link" : "links"}, collapsed`,
               priority: 0,
             })
@@ -1187,6 +1188,7 @@ const captureSnapshotInBrowser = (
       ...(parentKeys.length > 0 ? { parentKeys } : {}),
       role,
       name,
+      element,
       ...(unnamed ? { unnamed: true } : {}),
       ...(element === root ? { root: true } : {}),
       ...(isInteractive && checkName && !labelProxy ? { identityName } : {}),
@@ -1221,14 +1223,27 @@ const captureSnapshotInBrowser = (
       }
     }
   }
-  const finish = ({ interactiveElement, frameElement, ...rest }: PendingEntry): BrowserEntry => ({
+  const finish = ({ interactiveElement, frameElement, element, ...rest }: PendingEntry): BrowserEntry => ({
     ...rest,
+    ...(element && inViewportElements.has(element) ? { inViewport: true } : {}),
     ...(interactiveElement
       ? { selector: cssPath(interactiveElement) }
       : frameElement
       ? { selector: frameSelector(frameElement), iframe: true }
       : {}),
   })
+  // Region snapshots tag entries whose element intersects the viewport, so the caller keeps what is on
+  // screen first. One batched pass over the candidates; the walk above already computed layout.
+  const inViewportElements = new Set<Element>()
+  if (settings.viewportTagging) {
+    const viewWidth = document.documentElement.clientWidth || window.innerWidth
+    const viewHeight = document.documentElement.clientHeight || window.innerHeight
+    for (const entry of entries) {
+      const element = entry.element
+      const rect = element?.getBoundingClientRect()
+      if (element && rect && rect.bottom > 0 && rect.right > 0 && rect.top < viewHeight && rect.left < viewWidth) inViewportElements.add(element)
+    }
+  }
   // A find snapshot matches its query over every candidate, in page order, instead of the first maxItems by priority,
   // which a long page fills before reaching a late match. The caller matches (with a linear-time regex engine, never
   // the page's), so a match is judged on the line as the snapshot renders it.

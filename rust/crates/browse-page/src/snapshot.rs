@@ -67,6 +67,9 @@ pub struct Entry {
     pub iframe: bool,
     #[serde(default)]
     pub root: bool,
+    /// The element intersected the capture viewport; only set when the capture asked for viewport tagging.
+    #[serde(default)]
+    pub in_viewport: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -93,6 +96,7 @@ pub struct RenderedEntry {
     pub identity_name: Option<String>,
     pub ref_id: Option<String>,
     pub frame_key: Option<String>,
+    pub in_viewport: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -165,6 +169,8 @@ struct Settings {
     /// A child frame's notes are printed only when it has no lines, so a capture with lines skips the text note's walk
     /// and geometry reads.
     discard_notes: bool,
+    /// Tag entries with viewport intersection (region mode).
+    viewport_tagging: bool,
 }
 
 impl Settings {
@@ -189,6 +195,9 @@ impl Settings {
         if self.discard_notes {
             value["discardNotes"] = json!(true);
         }
+        if self.viewport_tagging {
+            value["viewportTagging"] = json!(true);
+        }
         value
     }
 
@@ -207,6 +216,7 @@ impl Settings {
             report_root_fallback: false,
             find_all: self.find_all,
             discard_notes: true,
+            viewport_tagging: self.viewport_tagging,
         }
     }
 }
@@ -276,6 +286,7 @@ fn render_capture(capture: &Capture) -> RenderedCapture {
             identity_name: entry.identity_name.clone(),
             ref_id: None,
             frame_key: None,
+            in_viewport: entry.in_viewport,
         })
         .collect();
     RenderedCapture { entries, depths }
@@ -780,6 +791,7 @@ pub async fn snapshot_outcome(page: &Arc<TabPage>, tab_state: &PageTab, options:
         find_all,
         // The document asked for, a `within` frame included, keeps its notes.
         discard_notes: false,
+        viewport_tagging: options.mode == Mode::Region,
     };
     let signature = json!({
         "compact": settings.compact,
@@ -1593,6 +1605,7 @@ mod tests {
             report_root_fallback: false,
             find_all: true,
             discard_notes: false,
+            viewport_tagging: false,
         };
         let json = settings.to_json();
         assert_eq!((json["findAll"].as_bool(), json.get("findPattern")), (Some(true), None));
@@ -1652,6 +1665,17 @@ mod tests {
         assert_eq!(out[1].prefix, "  - heading \"Hi\"");
         assert_eq!(out[2].prefix, "  - link \"Docs\"");
         assert_eq!(out[3].prefix, "- ... outline counts: 1 heading, 1 link, 1 landmark (2 lines omitted)");
+    }
+
+    #[test]
+    fn region_select_prefers_on_screen_entries() {
+        let mut on_screen = rendered("- paragraph \"here\"", "paragraph", None);
+        on_screen.in_viewport = true;
+        let entries = vec![rendered("- button \"Go\"", "button", Some("#go")), on_screen];
+        let (out, omitted_items, _) = region_select(entries, 1);
+        assert_eq!(omitted_items, 1);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].prefix.contains("paragraph"), "{}", out[0].prefix);
     }
 
     #[test]
@@ -1808,7 +1832,7 @@ mod tests {
 
     async fn run_test_capture_in(page: &Arc<TabPage>, frame: &str, follows_main: bool, deadline: Instant, settle: bool) -> Result<Capture> {
         let scope = Scope { frame: frame.into(), follows_main, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None };
-        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, discard_notes: false };
+        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, discard_notes: false, viewport_tagging: false };
         let captured_frame = std::sync::Mutex::new(frame.to_string());
         capture_main(page, &scope, &captured_frame, &settings, deadline, false, settle).await
     }

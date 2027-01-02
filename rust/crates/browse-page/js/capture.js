@@ -1222,6 +1222,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
               ...parentKeys.length > 0 ? { parentKeys } : {},
               role: "navigation",
               name: truncate(labelledName(navigation), 100) || "Navigation",
+              element: navigation,
               details: `${count} ${count === 1 ? "link" : "links"}, collapsed`,
               priority: 0
             });
@@ -1295,6 +1296,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       ...parentKeys.length > 0 ? { parentKeys } : {},
       role,
       name,
+      element,
       ...unnamed ? { unnamed: !0 } : {},
       ...element === root ? { root: !0 } : {},
       ...isInteractive && checkName && !labelProxy ? { identityName } : {},
@@ -1322,10 +1324,22 @@ return ((rootOrSettings, locatorSettings, naming) => {
       }
     }
   }
-  const finish = ({ interactiveElement, frameElement, ...rest }) => ({
+  const finish = ({ interactiveElement, frameElement, element, ...rest }) => ({
     ...rest,
+    ...element && inViewportElements.has(element) ? { inViewport: !0 } : {},
     ...interactiveElement ? { selector: cssPath(interactiveElement) } : frameElement ? { selector: frameSelector(frameElement), iframe: !0 } : {}
-  }), selected = settings.findAll ? entries.map(finish) : entries.map((entry, index) => ({ entry, index })).sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index).slice(0, settings.maxItems).sort((left, right) => left.index - right.index).map(({ entry }) => finish(entry)), needsSettle = Boolean(!settings.rootSelector && typeof MutationObserver < "u" && document.body && (Boolean(document.querySelector?.("[aria-busy='true'], .skeleton:not(.no-skeleton)")) || !selected.some((entry) => Boolean(entry.selector)) && typeof performance < "u" && performance.now() < 2500)), textNote = (() => {
+  });
+  const inViewportElements = new Set();
+  if (settings.viewportTagging) {
+    const viewWidth = document.documentElement.clientWidth || window.innerWidth;
+    const viewHeight = document.documentElement.clientHeight || window.innerHeight;
+    for (const entry of entries) {
+      const element = entry.element;
+      const rect = element?.getBoundingClientRect();
+      if (element && rect && rect.bottom > 0 && rect.right > 0 && rect.top < viewHeight && rect.left < viewWidth) inViewportElements.add(element);
+    }
+  }
+  const selected = settings.findAll ? entries.map(finish) : entries.map((entry, index) => ({ entry, index })).sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index).slice(0, settings.maxItems).sort((left, right) => left.index - right.index).map(({ entry }) => finish(entry)), needsSettle = Boolean(!settings.rootSelector && typeof MutationObserver < "u" && document.body && (Boolean(document.querySelector?.("[aria-busy='true'], .skeleton:not(.no-skeleton)")) || !selected.some((entry) => Boolean(entry.selector)) && typeof performance < "u" && performance.now() < 2500)), textNote = (() => {
     if (settings.discardNotes && selected.length > 0 || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root))
       return;
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"]), isInline = (element) => {

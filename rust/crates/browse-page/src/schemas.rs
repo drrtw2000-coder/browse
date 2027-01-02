@@ -70,7 +70,7 @@ pub(crate) fn snapshot_schema() -> Value {
             "depth": { "type": "integer", "description": "Heading/nesting depth (1-16, default 10)." },
             "maxItems": { "type": "integer", "description": "Most lines (1-200, default 80); important items are kept first." },
             "frames": { "type": "boolean", "description": "Include iframe content (default true)." },
-            "mode": { "type": "string", "enum": ["compact", "aria", "outline", "region", "full", "text"], "description": "compact (default): the outline above. outline: only headings, links and landmarks, with counts. region: interactive elements kept first under maxItems, selected from the whole candidate pool. full: the uncollapsed capture. aria: Playwright's ARIA snapshot in AI mode, with editable values redacted. text: the main content's plain text, no refs (find/within/diff do not apply)." },
+            "mode": { "type": "string", "enum": ["compact", "aria", "outline", "region", "full", "text"], "description": "compact (default): the outline above. outline: only headings, links and landmarks, with counts. region: elements in the viewport kept first (interactive before structural), then the rest, under maxItems, selected from the whole candidate pool. full: the uncollapsed capture. aria: Playwright's ARIA snapshot in AI mode, with editable values redacted. text: the main content's plain text, no refs (find/within/diff do not apply)." },
             "timeout": { "type": "integer", "description": "Milliseconds (default 10000)." },
             "tab": tab_prop(),
         })),
