@@ -658,8 +658,13 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                 bail!("{} is not a checkbox; pass value instead of checked", label);
             }
             let deadline = Instant::now() + timeout;
-            actions::wait_editable(&c.page, &resolved, deadline, force).await?;
-            let (resolved, point) = actions::ensure_reachable(&c.page, &c.tab_state, input, &field.spec, deadline, force).await?;
+            // Phase 2: on the tx path the visible/enabled/editable verdict rides ensure_reachable's planPoint
+            // (same deadline and wording), saving wait_editable's separate checkStates round trip.
+            let tx = actions::tx_actions_enabled();
+            if !tx {
+                actions::wait_editable(&c.page, &resolved, deadline, force).await?;
+            }
+            let (resolved, point, planned_kind) = actions::ensure_reachable(&c.page, &c.tab_state, input, &field.spec, deadline, force, if tx && !force { &["visible", "enabled", "editable"] } else { &[] }).await?;
             // Initial unblocked target resolution + reachability succeeded: any foreign extension UI that opens now
             // during field focus/typing is an autofill popup and may be evicted.
             fill_state.armed = true;
@@ -667,9 +672,14 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
             let mut input = input.with_eviction(Some(&fill_state.budget));
             let label = target_label(&field.spec, &resolved.label);
             let text = field.value.clone().unwrap_or_default();
-            // Always re-read kind on the fresh element after ensure_reachable so both human typing and
+            // Always read kind on the fresh element after ensure_reachable so both human typing and
             // prepare_fill's DOM-mutation check see its current type (non-string / old "input" fail closed).
-            let kind = page.call_element(&resolved.element, "kind", vec![], false).await?.as_str().unwrap_or_default().to_string();
+            // Phase 2: the reaching planPoint already classified it; only fall back to a kind re-read when
+            // no plan ran (legacy path, force, or a driver whose planPoint carries no kind).
+            let kind = match planned_kind {
+                Some(kind) => kind,
+                None => page.call_element(&resolved.element, "kind", vec![], false).await?.as_str().unwrap_or_default().to_string(),
+            };
             let human = input.human();
             let is_editable_kind = matches!(kind.as_str(), "text-input" | "number" | "textarea" | "contenteditable");
             let is_typed_kind = matches!(kind.as_str(), "text-input" | "textarea" | "contenteditable")

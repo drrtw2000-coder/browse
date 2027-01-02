@@ -42,7 +42,7 @@ enum Prepare {
 
 /// Phase 2: in-page action transactions (one-eval planPoint/verifyHit) are on unless opted out;
 /// `OPENCODE_BROWSER_TX_ACTIONS=off` restores the legacy checkStates/clickPoint/hitTest sequence.
-fn tx_actions_enabled() -> bool {
+pub(crate) fn tx_actions_enabled() -> bool {
     static TX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TX.get_or_init(|| !matches!(std::env::var("OPENCODE_BROWSER_TX_ACTIONS"), Ok(v) if v == "off" || v == "0"))
 }
@@ -93,16 +93,17 @@ fn describe(resolved: &Resolved, spec: &Spec) -> String {
 /// enabled and editable. When the element detaches or re-renders it resolves the spec again and checks the new
 /// element, until the deadline, and returns the element it checked, which is the one to write to. force does no
 /// check and just returns the element.
-pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, deadline: Instant, force: bool) -> Result<(Resolved, Option<Point>)> {
+pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, spec: &Spec, deadline: Instant, force: bool, states: &[&str]) -> Result<(Resolved, Option<Point>, Option<String>)> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(100));
         let resolved = target::resolve(page, tab_state, spec, ResolveOptions { timeout: remaining, act: true }).await?;
         if force {
-            return Ok((resolved, None));
+            return Ok((resolved, None, None));
         }
         let options = PointerOptions { timeout: remaining, force: false, position: None, hit_test: true, enabled: true };
-        match reach(page, input, &resolved, deadline, options, false, &[]).await {
-            Ok(point) => return Ok((resolved, point)),
+        match reach(page, input, &resolved, deadline, options, false, states).await {
+            // The third element is the tx plan's element kind, when one was planned (fill's kind re-read).
+            Ok((point, kind)) => return Ok((resolved, point, kind)),
             Err(Prepare::Detached) if Instant::now() < deadline => {
                 tokio::time::sleep(RETRY).await;
                 continue;
@@ -149,8 +150,8 @@ async fn prepare(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved
         }
     }
     match reach(page, input, resolved, deadline, options, true, if tx { &states } else { &[] }).await? {
-        Some(point) => Ok(point),
-        None => Err(Prepare::Failed(target::miss(format!("{name} has no visible box to click")))),
+        (Some(point), _) => Ok(point),
+        (None, _) => Err(Prepare::Failed(target::miss(format!("{name} has no visible box to click")))),
     }
 }
 
@@ -158,7 +159,7 @@ async fn prepare(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved
 /// a shift until the deadline. Returns None when it has no box to hit-test; wait_for_point says whether to retry
 /// that until the deadline or answer at once. On the legacy path `states` is empty (prepare already waited for
 /// them); on the tx path prepare hands its states over and the first planPoint verdict carries them.
-async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, deadline: Instant, options: PointerOptions, wait_for_point: bool, states: &[&str]) -> std::result::Result<Option<Point>, Prepare> {
+async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, deadline: Instant, options: PointerOptions, wait_for_point: bool, states: &[&str]) -> std::result::Result<(Option<Point>, Option<String>), Prepare> {
     let element = &resolved.element;
     let name = if resolved.label.is_empty() { "the element".to_string() } else { resolved.label.clone() };
     let track_scroll = options.hit_test && !options.force && element.frame != page.main_frame();
@@ -179,6 +180,8 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
     };
     let mut scroll_pending = plan_scroll;
     let mut pending_states: &[&str] = states;
+    // Fill's editable check reads "is read-only" (wait_editable's wording); prepare's reads "is not editable".
+    let editable_readonly = states.contains(&"editable");
     let mut hit_attempts = 0;
     let mut rescrolled = false;
     let mut last_box: Option<[f64; 4]> = None;
@@ -186,7 +189,7 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
     loop {
         // Phase 2: one planPoint eval yields the click point and this frame's hit verdict together
         // (legacy: separate clickPoint + hitTest evals). The ancestor-frame chain is still walked per owner.
-        let (point, planned_hit, planned_serial) = if tx {
+        let (point, planned_hit, planned_serial, planned_kind) = if tx {
             let scroll_in_plan = scroll_pending;
             scroll_pending = false;
             let plan = page.call_element(element, "planPoint", vec![v(pending_states), v(options.position.map(|p| json!({ "x": p.x, "y": p.y }))), v(scroll_in_plan)], true).await?;
@@ -198,7 +201,7 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                         let reason = match missing {
                             "visible" => "is not visible",
                             "enabled" => "is disabled",
-                            "editable" => "is not editable",
+                            "editable" => if editable_readonly { "is read-only" } else { "is not editable" },
                             "stable" => "keeps moving (it is animating)",
                             other => other,
                         };
@@ -208,13 +211,13 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                     continue;
                 }
             }
-            (plan["point"].clone(), plan["hit"].as_str().map(str::to_owned), plan["serial"].as_u64())
+            (plan["point"].clone(), plan["hit"].as_str().map(str::to_owned), plan["serial"].as_u64(), plan["kind"].as_str().filter(|k| !k.is_empty()).map(str::to_owned))
         } else {
-            (page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?, None, None)
+            (page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?, None, None, None)
         };
         if point.is_null() {
             if !wait_for_point || Instant::now() >= deadline || options.force {
-                return Ok(None);
+                return Ok((None, planned_kind));
             }
             tokio::time::sleep(RETRY).await;
             if track_scroll {
@@ -253,7 +256,7 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
             if scattered {
                 input.mark_aimed(mapped.point);
             }
-            return Ok(Some(mapped.point));
+            return Ok((Some(mapped.point), planned_kind));
         }
         let mut local_point = candidate;
         let mut hit = if tx && plan_fresh && candidate == center {
@@ -307,7 +310,7 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                 if tx && let Some(serial) = planned_serial {
                     input.set_expected_serial(serial);
                 }
-                return Ok(Some(mapped.point));
+                return Ok((Some(mapped.point), planned_kind));
             }
             Some(cover) => {
                 // prepare's "stable" check can pass while the element is still animating: it samples two frames

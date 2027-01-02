@@ -1029,6 +1029,7 @@
       return {
         serial,
         label: this.describe(element),
+        kind: this.kind(element),
         point,
         states: state,
         hit: point ? this.hitTest(element, point.x, point.y) : null,
