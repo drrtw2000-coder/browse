@@ -1,8 +1,9 @@
-//! The Labs feature `pageInResults`: `navigate` and the input tools return `page`, the outline with refs of a new
-//! document or else only the lines that changed since the last outline, so the agent needn't call `snapshot` after
-//! them; and an error about the target (no match, several matches, covered, hidden, stale) ends with the page's
-//! outline, in `execute` too. These reads never replace the diff/delta baseline, never give an existing ref to
-//! another element, show no field values or frame content, and skip read-only, lent and handed-off tabs.
+//! `navigate` and the input tools return `page` (graduated from the Labs feature `pageInResults` in Phase 4):
+//! the outline with refs of a new document or else only the lines that changed since the last outline, so the
+//! agent needn't call `snapshot` after them; and an error about the target (no match, several matches, covered,
+//! hidden, stale) ends with the page's outline, in `execute` too. These reads never replace the diff/delta
+//! baseline, never give an existing ref to another element, show no field values or frame content, and skip
+//! read-only, lent and handed-off tabs.
 
 use std::future::Future;
 use std::time::Duration;
@@ -13,9 +14,6 @@ use serde_json::{Value, json};
 use crate::snapshot::{self, PageRead, RenderedEntry};
 use crate::target;
 use crate::tools::open;
-
-/// The Labs feature this belongs to (`browse_relay::settings::LABS`).
-pub(crate) const LAB: &str = browse_core::features_gen::LAB_PAGE_IN_RESULTS;
 
 /// The tools whose results carry `page`.
 const TOOLS: &[&str] = &["navigate", "click", "fill", "type", "press", "select", "hover", "drag", "upload"];
@@ -54,7 +52,7 @@ pub fn split(message: &str) -> Option<(&str, &str)> {
     message.find(MISS_HEADING).map(|at| (&message[..at], &message[at..]))
 }
 
-/// Adds `page` to a successful result of `navigate` or an input tool, when the lab is on for its tab.
+/// Adds `page` to a successful result of `navigate` or an input tool, for eligible tabs.
 pub(crate) async fn with_page(ctx: &ToolContext, name: &str, args: &Value, mut output: ToolOutput) -> ToolOutput {
     if !TOOLS.contains(&name) || output.is_error || running_in_script() {
         return output;
@@ -85,8 +83,8 @@ pub(crate) async fn with_page(ctx: &ToolContext, name: &str, args: &Value, mut o
     output
 }
 
-/// The outline to end a failed call's message with: None while the lab is off, for errors that aren't about the
-/// target, or when the page can't be read in time.
+/// The outline to end a failed call's message with: None for errors that aren't about the target, or when
+/// the page can't be read in time.
 pub(crate) async fn on_miss(ctx: &ToolContext, args: &Value, error: &anyhow::Error) -> Option<String> {
     if !target::is_target_miss(error) {
         return None;
@@ -101,10 +99,10 @@ pub(crate) async fn on_miss(ctx: &ToolContext, args: &Value, error: &anyhow::Err
     }
 }
 
-/// Whether the lab is on for the tab and the tab is the agent's own to read: not read-only, not lent by the user,
-/// and no handoff waiting on the user in it.
+/// Whether the tab is the agent's own to read: not read-only, not lent by the user, and no handoff waiting
+/// on the user in it.
 async fn eligible(ctx: &ToolContext, tab: TabId) -> bool {
-    if !ctx.browser.lab_enabled(tab, LAB).await || ctx.browser.read_only(tab).await || ctx.browser.check_input(tab, "page").await.is_err() {
+    if ctx.browser.read_only(tab).await || ctx.browser.check_input(tab, "page").await.is_err() {
         return false;
     }
     ctx.browser.tabs().await.is_ok_and(|tabs| !tabs.iter().any(|t| t.tab == tab && t.lent))

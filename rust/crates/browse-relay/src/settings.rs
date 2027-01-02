@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn parses_the_labs_environment() {
-        assert_eq!(parse_labs("hold, staleSnapshot,inputframe,,pageInResults"), (vec!["hold", "staleSnapshot", "inputFrame", "pageInResults"], vec![]));
+        assert_eq!(parse_labs("hold, staleSnapshot,inputframe,,keyLayouts"), (vec!["hold", "staleSnapshot", "inputFrame", "keyLayouts"], vec![]));
         assert_eq!(parse_labs("pdf,nope"), (vec!["pdf"], vec!["nope".to_string()]));
         assert_eq!(parse_labs("ALL,typo"), (LABS.to_vec(), vec!["typo".to_string()]));
         assert_eq!(parse_labs(" "), (vec![], vec![]));

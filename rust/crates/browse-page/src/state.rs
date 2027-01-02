@@ -47,7 +47,7 @@ pub struct RefRegistry {
     pub selectors: HashMap<String, RefTarget>,
     pub latest: Option<Baseline>,
     pub baseline: Option<Baseline>,
-    /// The last outline a tool result carried as `page` (the Labs feature `pageInResults`), until a snapshot
+    /// The last outline a tool result carried as `page`, until a snapshot
     /// replaces `baseline`: the next `page` shows what changed since whichever of the two came last.
     pub page_last: Option<Baseline>,
     /// The refs of `known_document`'s last complete snapshot and of the partial ones since (`within`, `find`,

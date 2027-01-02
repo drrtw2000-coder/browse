@@ -43,13 +43,6 @@
       "description": "Experimental. Agents can name the iframe an element is in when they click, fill, type, press, select or hover, the same way they already can when running JavaScript, instead of writing one long selector that steps into the iframe."
     },
     {
-      "id": "pageInResults",
-      "key": "labsPageInResults",
-      "scope": "relay",
-      "label": "Page with action results",
-      "description": "Experimental. After an agent opens a page, clicks, fills, types or hovers, it gets an outline of the page back (only what changed, when it saw the page before), and an action that can't find or reach its element says what's on the page instead. The agent needs fewer steps to look at the page. Tabs you lent, read-only tabs and tabs waiting on you are left out, and so are field values and what's inside iframes."
-    },
-    {
       "id": "keyLayouts",
       "key": "labsKeyLayouts",
       "scope": "relay",
