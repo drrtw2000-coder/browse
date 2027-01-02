@@ -283,6 +283,17 @@ const sections: Record<(typeof SECTIONS)[number], (stack: Stack, m: Metrics) => 
         m[`snapshot.${pg}.ariaChars`] = ariaChars
         m[`snapshot.${pg}.ariaItems`] = ariaItems
       }
+      // Phase 4 modes on the dense and nested shapes: chars are the token signal, counters the eval cost.
+      if (pg === "dense" || pg === "nested-iframes") {
+        for (const mode of ["outline", "region", "text"]) {
+          const modeBefore = stack.perfCounters()
+          const snap = await stack.call("snapshot", { tab, mode })
+          if (!snap.ok) throw new Error(`snapshot ${pg} mode ${mode}: ${snap.text.slice(0, 200)}`)
+          recordPerf(m, `snapshot.${pg}.${mode}Counters`, perfDelta(modeBefore, stack.perfCounters()))
+          m[`snapshot.${pg}.${mode}Chars`] = snap.text.length
+          m[`snapshot.${pg}.${mode}Ms`] = snap.ms
+        }
+      }
       await closeTab(stack, tab)
     }
   },
