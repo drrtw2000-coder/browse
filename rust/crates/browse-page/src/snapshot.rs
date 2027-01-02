@@ -500,6 +500,7 @@ struct Budget {
     skipped_items: usize,
 }
 
+#[allow(dead_code)] // kept for its unit test; parallel capture uses the shared deadline instead of slices
 fn frame_timeout(remaining: u64, frames_left: usize) -> u64 {
     remaining.min(MAX_FRAME_TIMEOUT_MS.max(remaining / frames_left.max(1) as u64))
 }
@@ -1217,8 +1218,8 @@ async fn aria_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
         _ => (main.clone(), None),
     };
     let depth = Some(options.depth);
-    let mut frames = AriaFrames { budget: MAX_FRAMES, ..Default::default() };
-    let json = match aria_frame(page, &frame, root, depth, deadline, &mut frames, 1).await {
+    let frames = std::sync::Mutex::new(AriaFrames { budget: MAX_FRAMES, ..Default::default() });
+    let json = match aria_frame(page, &frame, root, depth, deadline, &frames, 1).await {
         Ok(json) => json,
         Err(error) if error.to_string() == "timed out" => bail!(
             "Aria snapshot timed out after {} ms: the page did not finish building its accessibility tree in time. Narrow it with within or depth, use the compact snapshot (leave mode unset), or pass a longer timeout.",
@@ -1231,14 +1232,18 @@ async fn aria_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
         .await
         .map_err(|e| if e.to_string() == "timed out" { anyhow!("Aria snapshot timed out while rendering; narrow it with within or depth") } else { e })?;
     let yaml = yaml.as_str().unwrap_or_default().to_string();
-    let mut rewritten = rewrite_aria_refs(&label_iframes(&yaml, &frames.labels));
-    if frames.skipped_limit > 0 {
+    let (labels, skipped_limit, skipped_deadline) = {
+        let held = frames.lock().unwrap();
+        (held.labels.clone(), held.skipped_limit, held.skipped_deadline)
+    };
+    let mut rewritten = rewrite_aria_refs(&label_iframes(&yaml, &labels));
+    if skipped_limit > 0 {
         rewritten.push('\n');
-        rewritten.push_str(&frame_skip_note(frames.skipped_limit, &format!("{MAX_FRAMES} iframes at most per snapshot")));
+        rewritten.push_str(&frame_skip_note(skipped_limit, &format!("{MAX_FRAMES} iframes at most per snapshot")));
     }
-    if frames.skipped_deadline > 0 {
+    if skipped_deadline > 0 {
         rewritten.push('\n');
-        rewritten.push_str(&frame_skip_note(frames.skipped_deadline, "snapshot deadline reached"));
+        rewritten.push_str(&frame_skip_note(skipped_deadline, "snapshot deadline reached"));
     }
     {
         // Phase 1c: a stale aria capture (a newer snapshot committed meanwhile) must not replace its refs.
@@ -1315,7 +1320,7 @@ fn aria_frame<'a>(
     root: Option<Element>,
     depth: Option<i64>,
     deadline: Instant,
-    frames: &'a mut AriaFrames,
+    frames: &'a std::sync::Mutex<AriaFrames>,
     level: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
     Box::pin(async move {
@@ -1325,11 +1330,14 @@ fn aria_frame<'a>(
         let depths = snapshot["iframeDepths"].as_object().cloned().unwrap_or_default();
         let iframe_refs: Vec<String> = snapshot["iframeRefs"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let shown: Vec<&String> = iframe_refs.iter().filter(|r| depths.contains_key(*r)).collect();
-        let mut children: HashMap<String, Value> = HashMap::new();
-        for (index, reference) in shown.iter().enumerate() {
+        let note = |frames: &std::sync::Mutex<AriaFrames>, reference: &str, name: &str, src: &str, note: Option<String>| {
+            frames.lock().unwrap().labels.insert(reference.to_string(), (name.to_string(), src.to_string(), note));
+        };
+        // Phase 3: resolve each shown iframe's element and label in parallel (cheap, independent evals),
+        // then run the budget/deadline accounting in document order exactly as the sequential loop did.
+        let label_deadline = deadline.max(Instant::now() + Duration::from_millis(300));
+        let resolved = futures_util::future::join_all(shown.iter().map(|reference| async move {
             let reference = (*reference).clone();
-            // The iframe element and its label; cheap, so it gets a short floor past the deadline.
-            let label_deadline = deadline.max(Instant::now() + Duration::from_millis(300));
             let element = with_deadline(label_deadline, async {
                 match page.call_element_result(frame, "ariaRef", vec![v(&reference)], true).await? {
                     ElementOr::Element(element) => Ok(element),
@@ -1344,45 +1352,67 @@ fn aria_frame<'a>(
             };
             let name = info["name"].as_str().unwrap_or("frame").to_string();
             let src = info["src"].as_str().unwrap_or_default().to_string();
-            let note = |frames: &mut AriaFrames, note: Option<String>| {
-                frames.labels.insert(reference.clone(), (name.clone(), src.clone(), note));
-            };
+            (reference, element, name, src)
+        }))
+        .await;
+        // Phase 3: capture shown child frames in parallel under the shared deadline (sequential before,
+        // each with a sliced frame_timeout). Budget slots are reserved in document order above in the
+        // check loop; labels and merges are applied in document order after the join, so output stays
+        // deterministic. Nested frames contend for the shared budget in completion order.
+        let mut jobs: Vec<(String, String, String, Element, Option<i64>)> = Vec::new();
+        for (reference, element, name, src) in resolved {
             let Some(element) = element else {
-                note(frames, Some("content not captured (the iframe is gone or has no frame attached)".into()));
+                note(frames, &reference, &name, &src, Some("content not captured (the iframe is gone or has no frame attached)".into()));
                 continue;
             };
             if level > MAX_FRAME_DEPTH {
-                note(frames, Some(format!("content not captured (frames nested deeper than {MAX_FRAME_DEPTH})")));
+                note(frames, &reference, &name, &src, Some(format!("content not captured (frames nested deeper than {MAX_FRAME_DEPTH})")));
                 continue;
             }
-            if frames.budget == 0 {
-                frames.skipped_limit += 1;
-                note(frames, None);
-                continue;
-            }
-            let remaining = ms_left(deadline);
-            if remaining == 0 {
-                frames.skipped_deadline += 1;
-                note(frames, None);
-                continue;
-            }
-            let timeout = frame_timeout(remaining, frames.budget.min(shown.len() - index));
-            let frame_deadline = deadline.min(Instant::now() + Duration::from_millis(timeout));
-            frames.budget -= 1;
-            let child_depth = depth.map(|d| d - depths[&reference].as_i64().unwrap_or(0) - 1);
-            let child_frame = match page.content_frame(&element, Duration::from_millis(timeout)).await {
-                Ok(child) => child,
-                Err(_) => {
-                    note(frames, Some("content not captured (the iframe is gone or has no frame attached)".into()));
-                    continue;
+            let over_budget = {
+                let mut held = frames.lock().unwrap();
+                if held.budget == 0 {
+                    held.skipped_limit += 1;
+                    true
+                } else {
+                    false
                 }
             };
-            match aria_frame(page, &child_frame, None, child_depth, frame_deadline, frames, level + 1).await {
+            if over_budget {
+                note(frames, &reference, &name, &src, None);
+                continue;
+            }
+            if ms_left(deadline) == 0 {
+                frames.lock().unwrap().skipped_deadline += 1;
+                note(frames, &reference, &name, &src, None);
+                continue;
+            }
+            frames.lock().unwrap().budget -= 1;
+            let child_depth = depth.map(|d| d - depths[&reference].as_i64().unwrap_or(0) - 1);
+            jobs.push((reference, name, src, element, child_depth));
+        }
+        let captures = futures_util::future::join_all(jobs.into_iter().map(|(reference, name, src, element, child_depth)| async move {
+            // Keep the two failure notes distinct, as the sequential loop did: no frame attached vs a
+            // capture that failed inside the child frame.
+            let child_frame = match page.content_frame(&element, Duration::from_millis(ms_left(deadline))).await {
+                Ok(child) => child,
+                Err(_) => return (reference, name, src, Err("content not captured (the iframe is gone or has no frame attached)".to_string())),
+            };
+            let outcome = match aria_frame(page, &child_frame, None, child_depth, deadline, frames, level + 1).await {
+                Ok(value) => Ok(value),
+                Err(error) => Err(format!("content not captured ({})", frame_failure_note(&error.to_string()))),
+            };
+            (reference, name, src, outcome)
+        }))
+        .await;
+        let mut children: HashMap<String, Value> = HashMap::new();
+        for (reference, name, src, outcome) in captures {
+            match outcome {
                 Ok(value) => {
-                    note(frames, None);
-                    children.insert(reference.clone(), value);
+                    note(frames, &reference, &name, &src, None);
+                    children.insert(reference, value);
                 }
-                Err(error) => note(frames, Some(format!("content not captured ({})", frame_failure_note(&error.to_string())))),
+                Err(note_text) => note(frames, &reference, &name, &src, Some(note_text)),
             }
         }
         merge_iframes(&mut json, &children);
