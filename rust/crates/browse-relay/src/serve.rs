@@ -389,8 +389,16 @@ fn untouched(response: Response<Full<Bytes>>) -> Answer {
     Answer { response, body: Body::Untouched }
 }
 
-fn too_large() -> Answer {
-    let error = json!({ "error": format!("Request body exceeds {MAX_BODY} bytes"), "code": "invalid-request" });
+fn too_large(path: &str) -> Answer {
+    // Phase 5: name the way around the wall instead of leaving a dead end: the 16 MiB per-request cap is
+    // the real limit for inline uploads (the upload tool itself allows 50 MiB), so point at path-based
+    // files or splitting. The hint rides the error string itself, which every client surfaces verbatim.
+    let hint = if path == "/tools/call" {
+        "; for large files pass a path this machine can read in the upload tool's files instead of inline base64 data, or split the payload across calls"
+    } else {
+        ""
+    };
+    let error = json!({ "error": format!("Request body exceeds {MAX_BODY} bytes (the relay's per-request limit){hint}"), "code": "invalid-request" });
     Answer { response: json_response(StatusCode::PAYLOAD_TOO_LARGE, &error), body: Body::Refused }
 }
 
@@ -536,11 +544,11 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
     // (route). Only POST carries one, and one announced over the limit is refused without reading a byte.
     let body = if method == hyper::Method::POST {
         if request.body().size_hint().lower() > MAX_BODY as u64 {
-            return too_large();
+            return too_large(&path);
         }
         match Limited::new(request.body_mut(), MAX_BODY).collect().await {
             Ok(collected) => collected.to_bytes(),
-            Err(_) => return too_large(),
+            Err(_) => return too_large(&path),
         }
     } else {
         Bytes::new()
