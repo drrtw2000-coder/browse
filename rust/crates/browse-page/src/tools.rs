@@ -628,14 +628,14 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                 (None, Some(value)) => !matches!(value.to_ascii_lowercase().as_str(), "false" | "off" | "no" | "0" | "unchecked" | ""),
                 (None, None) => bail!("{} is a {kind}; pass checked: true or false", label),
             };
-            let current = c.page.call_element(&resolved.element, "isChecked", vec![], true).await?.as_bool().unwrap_or(false);
+            let current = c.page.call_element(&resolved.element, "isChecked", vec![], false).await?.as_bool().unwrap_or(false);
             if current != desired {
                 if kind == "radio" && !desired {
                     bail!("{} is a radio button; check another option instead of unchecking it", label);
                 }
                 let (_, at) = actions::locate(&c.page, &c.tab_state, input, &field.spec, PointerOptions { timeout, force, position: None, hit_test: true, enabled: true }).await?;
                 input.click(at, "left", 1).await?;
-                let now = c.page.call_element(&resolved.element, "isChecked", vec![], true).await.ok().and_then(|v| v.as_bool());
+                let now = c.page.call_element(&resolved.element, "isChecked", vec![], false).await.ok().and_then(|v| v.as_bool());
                 if now == Some(current) {
                     bail!("Clicking {} did not change its checked state", label);
                 }
@@ -722,7 +722,7 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
                 Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
                 _ => {}
             }
-            let secret = page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+            let secret = page.call_element(&resolved.element, "isSecret", vec![], false).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
             if secret {
                 return Ok(json!({ "target": label, "value": format!("[hidden: {} characters]", text.chars().count()) }));
             }
@@ -753,7 +753,7 @@ async fn focus_target(
         None => c.page.clone(),
     };
     let mut input = input.with_eviction(arm_budget);
-    if input.human() && page.call_element(&resolved.element, "isTextEntry", vec![], true).await?.as_bool() == Some(true) {
+    if input.human() && page.call_element(&resolved.element, "isTextEntry", vec![], false).await?.as_bool() == Some(true) {
         if page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
             return Ok(Some(target_label(&spec, &resolved.label)));
         }
@@ -763,7 +763,7 @@ async fn focus_target(
         let label = target_label(&spec, &resolved.label);
         // The click lands mid-field; typing into a field that wasn't focused appends, unless a position was given.
         if !was_focused && args.get("position").is_none() {
-            page.call_element(&resolved.element, "caretToEnd", vec![], true).await?;
+            page.call_element(&resolved.element, "caretToEnd", vec![], false).await?;
         }
         if page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
             // The click didn't focus it (a custom widget, or the click landed on a non-focusable part): focus it.

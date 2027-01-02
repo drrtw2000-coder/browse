@@ -529,7 +529,7 @@ fn plan_temporal_keys(value: TemporalValue, locale: TemporalLocale) -> Option<Ve
 
 async fn inspect_control(page: &TabPage, element: &Element) -> Option<InspectedControl> {
     const DECLARATION: &str = r#"function (element) {
-        const target = this.inj.retarget(element, "follow-label");
+        const target = this.retarget(element, "follow-label");
         if (!target || !target.isConnected) return { disconnected: true };
         if (!(target instanceof HTMLInputElement)) return null;
         const type = typeof target.type === "string" ? target.type.toLowerCase() : "";
@@ -562,7 +562,7 @@ async fn inspect_control(page: &TabPage, element: &Element) -> Option<InspectedC
         return { type, disabled, readOnly, value, badInput, step: target.step, dateOrder, hour12 };
     }"#;
     let args = [DriverArg::Ref(element.handle.clone())];
-    let info = page.call_helpers_fn(&element.frame, DECLARATION, &args, false, true).await.ok()?;
+    let info = page.call_helpers_fn(&element.frame, DECLARATION, &args, false, false).await.ok()?;
     if info.get("disconnected").and_then(Value::as_bool) == Some(true) {
         return Some(InspectedControl::Disconnected);
     }
@@ -603,12 +603,12 @@ async fn read_control_value(page: &TabPage, element: &Element) -> Option<Control
         return None;
     }
     const DECLARATION: &str = r#"function (element) {
-        const target = this.inj.retarget(element, "follow-label");
+        const target = this.retarget(element, "follow-label");
         if (!target || !target.isConnected || !(target instanceof HTMLInputElement)) return null;
         return { value: target.value, badInput: target.validity?.badInput === true };
     }"#;
     let args = [DriverArg::Ref(element.handle.clone())];
-    let info = page.call_helpers_fn(&element.frame, DECLARATION, &args, false, true).await.ok()?;
+    let info = page.call_helpers_fn(&element.frame, DECLARATION, &args, false, false).await.ok()?;
     Some(ControlValue {
         value: info.get("value")?.as_str()?.to_string(),
         bad_input: info.get("badInput")?.as_bool()?,
@@ -638,19 +638,19 @@ async fn wait_for_focused_key(page: &TabPage, input: &mut Input<'_>, element: &E
 
 async fn focus_control(page: &TabPage, element: &Element) -> bool {
     const DECLARATION: &str = r#"function (element) {
-        const target = this.inj.retarget(element, "follow-label");
+        const target = this.retarget(element, "follow-label");
         if (!target || !target.isConnected) return false;
         target.focus({ preventScroll: true });
         return true;
     }"#;
     let args = [DriverArg::Ref(element.handle.clone())];
-    let ok = page.call_helpers_fn(&element.frame, DECLARATION, &args, false, true).await.ok().and_then(|val| val.as_bool()).unwrap_or(false);
+    let ok = page.call_helpers_fn(&element.frame, DECLARATION, &args, false, false).await.ok().and_then(|val| val.as_bool()).unwrap_or(false);
     ok && is_focused(page, element).await
 }
 
 async fn is_point_on_target(page: &TabPage, element: &Element, local: Point, chain: &[(Element, Point)]) -> bool {
     const DECLARATION: &str = r#"function (element, x, y) {
-        const target = this.inj.retarget(element, "follow-label");
+        const target = this.retarget(element, "follow-label");
         if (!target || !target.isConnected) return false;
         const win = target.ownerDocument.defaultView;
         if (!win || x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) return false;
@@ -663,13 +663,13 @@ async fn is_point_on_target(page: &TabPage, element: &Element, local: Point, cha
         return hit === target;
     }"#;
     let args = [DriverArg::Ref(element.handle.clone()), DriverArg::Json(json!(local.x)), DriverArg::Json(json!(local.y))];
-    if !page.call_helpers_fn(&element.frame, DECLARATION, &args, false, true).await.ok().and_then(|val| val.as_bool()).unwrap_or(false) {
+    if !page.call_helpers_fn(&element.frame, DECLARATION, &args, false, false).await.ok().and_then(|val| val.as_bool()).unwrap_or(false) {
         return false;
     }
-    let local_hit = page.call_element(element, "hitTest", vec![v(local.x), v(local.y)], true).await;
+    let local_hit = page.call_element(element, "hitTest", vec![v(local.x), v(local.y)], false).await;
     if local_hit.ok().as_ref().and_then(Value::as_str) != Some("done") { return false; }
     for (owner, pt) in chain {
-        let res = page.call_element(owner, "hitTest", vec![v(pt.x), v(pt.y)], true).await;
+        let res = page.call_element(owner, "hitTest", vec![v(pt.x), v(pt.y)], false).await;
         if res.ok().as_ref().and_then(Value::as_str) != Some("done") { return false; }
     }
     true

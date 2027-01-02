@@ -21,7 +21,7 @@ pub(crate) async fn select_options(c: &Ctx, element: &Element, options: &[Value]
     loop {
         // Check enabled via checkStates (in ffext-helpers-v1) before mutating, so older Firefox add-ons whose
         // selectOptions lacks the :disabled guard never change or clear a disabled select (e.g. values: []).
-        match c.page.call_element(element, "checkStates", vec![v(["enabled"])], true).await?.as_str() {
+        match c.page.call_element(element, "checkStates", vec![v(["enabled"])], false).await?.as_str() {
             Some("ok") => {}
             Some("enabled") if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -35,7 +35,7 @@ pub(crate) async fn select_options(c: &Ctx, element: &Element, options: &[Value]
         match result.as_str() {
             Some("error:optionsnotfound") if Instant::now() < deadline => {}
             Some("error:optionsnotfound") => {
-                let available = c.page.call_element(element, "optionLabels", vec![], true).await.unwrap_or(Value::Null);
+                let available = c.page.call_element(element, "optionLabels", vec![], false).await.unwrap_or(Value::Null);
                 let listed: Vec<String> = available
                     .as_array()
                     .map(|a| a.iter().map(|o| {
@@ -280,7 +280,7 @@ pub(crate) async fn select_by_key(c: &Ctx, input: &mut Input<'_>, element: &Elem
     let delta = target_index as i64 - current_index;
     if delta == 0 {
         // Older Firefox add-ons report element.disabled in selectState, missing a disabled ancestor fieldset.
-        if c.page.call_element(element, "checkStates", vec![v(["enabled"])], true).await?.as_str() != Some("ok") {
+        if c.page.call_element(element, "checkStates", vec![v(["enabled"])], false).await?.as_str() != Some("ok") {
             return Ok(None);
         }
         return Ok(Some(json!([target["value"].clone()])));

@@ -132,7 +132,7 @@ pub(crate) async fn upload(ctx: ToolContext, args: Value) -> Result<ToolOutput> 
         Box::pin(async move {
             let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
             let name = if resolved.label.is_empty() { spec.label() } else { resolved.label.clone() };
-            let (target, interception) = match c.page.call_element_result(&resolved.element.frame, "fileInput", vec![Arg::Element(resolved.element.clone())], true).await? {
+            let (target, interception) = match c.page.call_element_result(&resolved.element.frame, "fileInput", vec![Arg::Element(resolved.element.clone())], false).await? {
                 ElementOr::Element(element) => (element, None),
                 ElementOr::Status(_) => {
                     let (target, interception) = upload_through_file_chooser(c, input, &spec, &name, timeout, explicit_timeout).await?;

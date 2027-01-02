@@ -53,6 +53,202 @@
     const style = getComputedStyle(element)
     return style.display === "none" || style.visibility === "hidden"
   }
+  // Pure ports of the three injected-script utilities the action paths use (retarget, elementState,
+  // expectHitTarget, from Playwright's InjectedScript), so click/hover/check flows never install the
+  // selector engine. Anything that resolves selectors or calls inj.fill/focusNode still installs it.
+  const parentOrHost = (element) => element.parentElement ?? (element.parentNode?.nodeType === 11 ? element.parentNode.host : undefined)
+  const shadowRootOrDocument = (element) => {
+    let node = element
+    while (node.parentNode) node = node.parentNode
+    return node.nodeType === 11 || node.nodeType === 9 ? node : undefined
+  }
+  const retarget = (node, behavior) => {
+    let element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement
+    if (!element) return null
+    if (behavior === "none") return element
+    if (!element.matches("input, textarea, select") && !element.isContentEditable) {
+      element = element.closest(behavior === "button-link" ? "button, [role=button], a, [role=link]" : "button, [role=button], [role=checkbox], [role=radio]") || element
+    }
+    if (behavior === "follow-label" && !element.matches("a, input, textarea, button, select, [role=link], [role=button], [role=checkbox], [role=radio]") && !element.isContentEditable) {
+      const label = element.closest("label")
+      if (label?.control) element = label.control
+    }
+    return element
+  }
+  const elementVisible = (element) => {
+    const view = element.ownerDocument?.defaultView
+    const style = view ? view.getComputedStyle(element) : undefined
+    if (!style) return true
+    if (style.display === "contents") {
+      for (let child = element.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType === 1 && elementVisible(child)) return true
+        if (child.nodeType === 3) {
+          const range = child.ownerDocument.createRange()
+          range.selectNode(child)
+          const rect = range.getBoundingClientRect()
+          if (rect.width > 0 && rect.height > 0) return true
+        }
+      }
+      return false
+    }
+    if (typeof element.checkVisibility === "function" && !element.checkVisibility()) return false
+    if (style.visibility !== "visible") return false
+    const rect = element.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0
+  }
+  let namingForRole
+  const roleOf = (element) => (namingForRole ??= createNaming()).roleFor(element)
+  const tagOf = (element) => (element.tagName || "").toUpperCase()
+  const kAriaDisabledRoles = ["application", "button", "composite", "gridcell", "group", "input", "link", "menuitem", "scrollbar", "separator", "tab", "checkbox", "columnheader", "combobox", "grid", "listbox", "menu", "menubar", "menuitemcheckbox", "menuitemradio", "option", "radio", "radiogroup", "row", "rowheader", "searchbox", "select", "slider", "spinbutton", "switch", "tablist", "textbox", "toolbar", "tree", "treegrid", "treeitem"]
+  const kAriaReadonlyRoles = ["checkbox", "combobox", "grid", "gridcell", "listbox", "radiogroup", "slider", "spinbutton", "textbox", "columnheader", "rowheader", "searchbox", "switch", "treegrid"]
+  const kAriaCheckedRoles = ["checkbox", "menuitemcheckbox", "option", "radio", "switch", "menuitemradio", "treeitem"]
+  const ariaDisabledOf = (element) => {
+    const tag = tagOf(element)
+    if (["BUTTON", "INPUT", "SELECT", "TEXTAREA", "OPTION", "OPTGROUP"].includes(tag)) {
+      if (element.hasAttribute("disabled")) return true
+      if (tag === "OPTION" && element.closest("OPTGROUP[DISABLED]")) return true
+      const fieldset = element.closest("FIELDSET[DISABLED]")
+      if (fieldset) {
+        const legend = fieldset.querySelector(":scope > LEGEND")
+        if (!legend || !legend.contains(element)) return true
+      }
+    }
+    if (!kAriaDisabledRoles.includes(roleOf(element) || "")) return false
+    let current = element
+    while (current) {
+      const attr = (current.getAttribute?.("aria-disabled") || "").toLowerCase()
+      if (attr === "true") return true
+      if (attr === "false") return false
+      current = parentOrHost(current)
+    }
+    return false
+  }
+  const readonlyOf = (element) => {
+    const tag = tagOf(element)
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return element.hasAttribute("readonly")
+    if (kAriaReadonlyRoles.includes(roleOf(element) || "")) return element.getAttribute("aria-readonly") === "true"
+    if (element.isContentEditable) return false
+    throw new Error("Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]")
+  }
+  const checkedOf = (element, allowMixed) => {
+    const tag = tagOf(element)
+    if (allowMixed && tag === "INPUT" && element.indeterminate) return "mixed"
+    if (tag === "INPUT" && ["checkbox", "radio"].includes(element.type)) return element.checked
+    if (kAriaCheckedRoles.includes(roleOf(element) || "")) {
+      const checked = element.getAttribute("aria-checked")
+      if (checked === "true") return true
+      if (allowMixed && checked === "mixed") return "mixed"
+      return false
+    }
+    return "error"
+  }
+  const elementStateOf = (node, state) => {
+    const element = retarget(node, ["visible", "hidden"].includes(state) ? "none" : "follow-label")
+    if (!element || !element.isConnected) {
+      if (state === "hidden") return { matches: true, received: "hidden" }
+      return { matches: false, received: "error:notconnected" }
+    }
+    if (state === "visible" || state === "hidden") {
+      const visible = elementVisible(element)
+      return { matches: state === "visible" ? visible : !visible, received: visible ? "visible" : "hidden" }
+    }
+    if (state === "disabled" || state === "enabled") {
+      const disabled = ariaDisabledOf(element)
+      return { matches: state === "disabled" ? disabled : !disabled, received: disabled ? "disabled" : "enabled" }
+    }
+    if (state === "editable") {
+      const disabled = ariaDisabledOf(element)
+      const readonly = readonlyOf(element)
+      return { matches: !disabled && !readonly, received: disabled ? "disabled" : readonly ? "readOnly" : "editable" }
+    }
+    if (state === "checked" || state === "unchecked") {
+      const checked = checkedOf(element, false)
+      if (checked === "error") throw new Error("Not a checkbox or radio button")
+      return { matches: (state === "checked") === checked, received: checked ? "checked" : "unchecked", isRadio: tagOf(element) === "INPUT" && element.type === "radio" }
+    }
+    if (state === "indeterminate") {
+      const checked = checkedOf(element, true)
+      if (checked === "error") throw new Error("Not a checkbox or radio button")
+      return { matches: checked === "mixed", received: checked === true ? "checked" : checked === false ? "unchecked" : "mixed" }
+    }
+    throw new Error(`Unexpected element state "${state}"`)
+  }
+  const oneLine = (s) => s.replace(/\n/g, "\u21B5").replace(/\t/g, "\u21C6")
+  const trimWithEllipsis = (input, cap) => {
+    if (input.length <= cap) return input
+    const chars = [...input]
+    return chars.length > cap ? chars.slice(0, cap - 1).join("") + "\u2026" : chars.join("")
+  }
+  const booleanAttributes = new Set(["checked", "selected", "disabled", "readonly", "multiple"])
+  const autoClosingTags = new Set(["AREA", "BASE", "BR", "COL", "COMMAND", "EMBED", "HR", "IMG", "INPUT", "KEYGEN", "LINK", "MENUITEM", "META", "PARAM", "SOURCE", "TRACK", "WBR"])
+  const previewNode = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return oneLine(`#text=${node.nodeValue || ""}`)
+    if (node.nodeType !== Node.ELEMENT_NODE) return oneLine(`<${node.nodeName.toLowerCase()} />`)
+    const element = node
+    const attrs = []
+    for (let i = 0; i < element.attributes.length; i++) {
+      const { name, value } = element.attributes[i]
+      if (name === "style") continue
+      if (!value && booleanAttributes.has(name)) attrs.push(` ${name}`)
+      else attrs.push(` ${name}="${value}"`)
+    }
+    attrs.sort((a, b) => a.length - b.length)
+    const attrText = trimWithEllipsis(attrs.join(""), 500)
+    if (autoClosingTags.has(element.nodeName)) return oneLine(`<${element.nodeName.toLowerCase()}${attrText}/>`)
+    const children = element.childNodes
+    let onlyText = false
+    if (children.length <= 5) {
+      onlyText = true
+      for (let i = 0; i < children.length; i++) onlyText = onlyText && children[i].nodeType === Node.TEXT_NODE
+    }
+    const text = onlyText ? element.textContent || "" : children.length ? "\u2026" : ""
+    return oneLine(`<${element.nodeName.toLowerCase()}${attrText}>${trimWithEllipsis(text, 50)}</${element.nodeName.toLowerCase()}>`)
+  }
+  const expectHitTarget = (hitPoint, targetElement) => {
+    const roots = []
+    let parentElement = targetElement
+    while (parentElement) {
+      const root = shadowRootOrDocument(parentElement)
+      if (!root) break
+      roots.push(root)
+      if (root.nodeType === 9) break
+      parentElement = root.host
+    }
+    let hitElement
+    for (let index = roots.length - 1; index >= 0; index--) {
+      const root = roots[index]
+      const elements = root.elementsFromPoint(hitPoint.x, hitPoint.y)
+      const singleElement = root.elementFromPoint(hitPoint.x, hitPoint.y)
+      if (singleElement && elements[0] && parentOrHost(singleElement) === elements[0]) {
+        const style = singleElement.ownerDocument?.defaultView?.getComputedStyle(singleElement)
+        if (style?.display === "contents") elements.unshift(singleElement)
+      }
+      if (elements[0] && elements[0].shadowRoot === root && elements[1] === singleElement) elements.shift()
+      const innerElement = elements[0]
+      if (!innerElement) break
+      hitElement = innerElement
+      if (index && innerElement !== roots[index - 1].host) break
+    }
+    const hitParents = []
+    while (hitElement && hitElement !== targetElement) {
+      hitParents.push(hitElement)
+      hitElement = hitElement.assignedSlot ?? parentOrHost(hitElement)
+    }
+    if (hitElement === targetElement) return "done"
+    const hitTargetDescription = previewNode(hitParents[0] || targetElement.ownerDocument.documentElement)
+    let rootHitTargetDescription
+    let element = targetElement
+    while (element) {
+      const index = hitParents.indexOf(element)
+      if (index !== -1) {
+        if (index > 1) rootHitTargetDescription = previewNode(hitParents[index - 1])
+        break
+      }
+      element = parentOrHost(element)
+    }
+    if (rootHitTargetDescription) return { hitTargetDescription: `${hitTargetDescription} from ${rootHitTargetDescription} subtree` }
+    return { hitTargetDescription }
+  }
   // Input types a click activates (submits, toggles or opens a picker): never clicked just to focus them.
   const clickActivatedInputTypes = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range"])
   // Input types filled via keyboard input (matches injected-script.js kInputTypesToTypeInto, excluding "number"
@@ -505,6 +701,11 @@
       return result
     },
 
+    // The pure retarget above, exposed for declaration-string callers (fill checks, point probes) that
+    // run with this helpers object as `this` but must not force a selector-engine install.
+    retarget(element, behavior) {
+      return retarget(element, behavior)
+    },
     // Selectors (Playwright syntax through the injected script).
     queryAll(selector, root) {
       const inj = this.inj
@@ -956,12 +1157,12 @@
       if (!element.isConnected) return "notconnected"
       for (const state of states) {
         if (state === "stable") continue
-        const result = this.inj.elementState(element, state)
+        const result = elementStateOf(element, state)
         if (result.received === "error:notconnected") return "notconnected"
         if (!result.matches) return state
       }
       if (states.includes("stable")) {
-        const target = this.inj.retarget(element, "no-follow-label")
+        const target = retarget(element, "no-follow-label")
         if (!target) return "notconnected"
         let last = rectOf(target)
         if (document.visibilityState === "visible") {
@@ -1038,9 +1239,9 @@
     },
     // "done" or a description of the element that would receive the click instead.
     hitTest(element, x, y) {
-      const target = this.inj.retarget(element, "button-link")
+      const target = retarget(element, "button-link")
       if (!target || !target.isConnected) return "notconnected"
-      const result = this.inj.expectHitTarget({ x, y }, target)
+      const result = expectHitTarget({ x, y }, target)
       if (result === "done") return "done"
       // A <label> for this control placed over it (a floating label): clicking the label focuses or activates the
       // control, so it is not covering it. Look in the element's own root, shadow DOM included.
@@ -1105,7 +1306,7 @@
     // Input preparation.
     fill(element, value, selectOnly) {
       if (selectOnly) {
-        const target = this.inj.retarget(element, "follow-label")
+        const target = this.retarget(element, "follow-label")
         if (!target) return "error:notconnected"
         if (
           target.nodeName.toLowerCase() === "input" &&
@@ -1123,7 +1324,7 @@
     // Focuses a field for typing. A field that wasn't focused gets its caret at the end, so typed text appends;
     // a focused one keeps its caret and selection.
     focusForTyping(element) {
-      const target = this.inj.retarget(element, "follow-label") || element
+      const target = this.retarget(element, "follow-label") || element
       let active = document.activeElement
       while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
       if (active === target) return "ok"
@@ -1134,7 +1335,7 @@
     },
     // Puts the caret after the field's text (inputs, textareas, contenteditable).
     caretToEnd(element) {
-      const target = this.inj.retarget(element, "follow-label") || element
+      const target = retarget(element, "follow-label") || element
       try {
         if ((target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) && typeof target.value === "string") {
           const end = target.value.length
@@ -1152,19 +1353,19 @@
     // Whether a person would click the element to type into it: text fields, textareas and contenteditable. A click
     // on a button, link, checkbox or select activates it, so press/type focus those without one.
     isTextEntry(element) {
-      const target = this.inj.retarget(element, "follow-label") || element
+      const target = retarget(element, "follow-label") || element
       if (target instanceof HTMLTextAreaElement) return true
       if (target instanceof HTMLInputElement) return !clickActivatedInputTypes.has(target.type.toLowerCase())
       return target.isContentEditable === true
     },
     // Whether a fill result may show the value: not for passwords and one-time codes.
     isSecret(element) {
-      const target = this.inj.retarget(element, "follow-label") || element
+      const target = retarget(element, "follow-label") || element
       if (!(target instanceof HTMLInputElement)) return false
       return target.type.toLowerCase() === "password" || /one-time-code|password/.test(target.autocomplete || "")
     },
     optionLabels(element) {
-      const select = this.inj.retarget(element, "follow-label")
+      const select = retarget(element, "follow-label")
       if (!(select instanceof HTMLSelectElement)) return []
       return Array.from(select.options).slice(0, 50).map((option) => ({ value: option.value, label: option.label || option.text, disabled: option.disabled }))
     },
@@ -1172,11 +1373,11 @@
       return this.inj.selectText(element)
     },
     isChecked(element) {
-      const result = this.inj.elementState(element, "checked")
+      const result = elementStateOf(element, "checked")
       return result.matches
     },
     selectOptions(element, options) {
-      const select = this.inj.retarget(element, "follow-label")
+      const select = this.retarget(element, "follow-label")
       if (!select || !select.isConnected) return "error:notconnected"
       // InjectedScript.selectOptions only checks the matched option, so a disabled select (or one inside a disabled
       // fieldset) would still change. Throw instead of returning a new status string: v0.5.1/v0.5.2 callers treat
@@ -1187,7 +1388,7 @@
       return this.inj.selectOptions(element, options)
     },
     fileInput(element) {
-      const target = this.inj.retarget(element, "follow-label")
+      const target = retarget(element, "follow-label")
       if (target instanceof HTMLInputElement && target.type.toLowerCase() === "file") return target
       return "not-file-input"
     },

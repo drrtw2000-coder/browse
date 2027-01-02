@@ -129,7 +129,7 @@ async fn prepare(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved
     // path keeps its separate checkStates loop here, before any scrolling, exactly as before.
     if !options.force && !tx {
         loop {
-            let state = page.call_element(element, "checkStates", vec![v(&states)], true).await?;
+            let state = page.call_element(element, "checkStates", vec![v(&states)], false).await?;
             match state.as_str().unwrap_or("ok") {
                 "ok" => break,
                 "notconnected" => return Err(Prepare::Detached),
@@ -192,7 +192,7 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
         let (point, planned_hit, planned_serial, planned_kind) = if tx {
             let scroll_in_plan = scroll_pending;
             scroll_pending = false;
-            let plan = page.call_element(element, "planPoint", vec![v(pending_states), v(options.position.map(|p| json!({ "x": p.x, "y": p.y }))), v(scroll_in_plan)], true).await?;
+            let plan = page.call_element(element, "planPoint", vec![v(pending_states), v(options.position.map(|p| json!({ "x": p.x, "y": p.y }))), v(scroll_in_plan)], false).await?;
             match plan["states"].as_str().unwrap_or("ok") {
                 "ok" => pending_states = &[],
                 "notconnected" => return Err(Prepare::Detached),
@@ -213,7 +213,7 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
             }
             (plan["point"].clone(), plan["hit"].as_str().map(str::to_owned), plan["serial"].as_u64(), plan["kind"].as_str().filter(|k| !k.is_empty()).map(str::to_owned))
         } else {
-            (page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], true).await?, None, None, None)
+            (page.call_element(element, "clickPoint", vec![v(options.position.map(|p| json!({ "x": p.x, "y": p.y })))], false).await?, None, None, None)
         };
         if point.is_null() {
             if !wait_for_point || Instant::now() >= deadline || options.force {
@@ -364,7 +364,7 @@ fn moved(last: Option<[f64; 4]>, now: [f64; 4]) -> bool {
 }
 
 pub(crate) async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Point, chain: &[(Element, Point)]) -> Result<Option<String>> {
-    let result = page.call_element(element, "hitTest", vec![v(local.x), v(local.y)], true).await?;
+    let result = page.call_element(element, "hitTest", vec![v(local.x), v(local.y)], false).await?;
     match result.as_str() {
         Some("done") => {}
         Some("notconnected") => bail!("The element's document changed while checking it"),
@@ -378,7 +378,7 @@ pub(crate) async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Poin
 /// can cover the whole iframe). Phase 2: split out so a planPoint/verifyHit verdict can reuse it.
 pub(crate) async fn hit_test_chain(page: &Arc<TabPage>, chain: &[(Element, Point)]) -> Result<Option<String>> {
     for (owner, point) in chain {
-        let result = page.call_element(owner, "hitTest", vec![v(point.x), v(point.y)], true).await?;
+        let result = page.call_element(owner, "hitTest", vec![v(point.x), v(point.y)], false).await?;
         match result.as_str() {
             Some("done") | None => {}
             Some("notconnected") => bail!("The element's document changed while checking it"),
@@ -391,7 +391,7 @@ pub(crate) async fn hit_test_chain(page: &Arc<TabPage>, chain: &[(Element, Point
 /// Phase 2: post-move verification of the element `planPoint` planned under `serial`, at local point
 /// (`x`, `y`): one verifyHit eval for the element's own frame, then the ancestor chain as `hit_test` walks it.
 pub(crate) async fn verify_hit(page: &Arc<TabPage>, element: &Element, serial: u64, x: f64, y: f64, chain: &[(Element, Point)]) -> Result<Option<String>> {
-    let result = page.call_element(element, "verifyHit", vec![v(serial), v(x), v(y)], true).await?;
+    let result = page.call_element(element, "verifyHit", vec![v(serial), v(x), v(y)], false).await?;
     if result["ok"].as_bool() == Some(true) {
         return hit_test_chain(page, chain).await;
     }
@@ -660,7 +660,7 @@ pub async fn release_modifiers(input: &mut Input<'_>, held: &[crate::input::KeyD
 /// to the standard `fill` helper (for example, to report its exact validation error).
 async fn inspect_human_fill(page: &TabPage, element: &Element, text: &str) -> Option<(String, bool)> {
     const DECLARATION: &str = r#"function (element, value) {
-        const target = this.inj.retarget(element, "follow-label");
+        const target = this.retarget(element, "follow-label");
         if (!target || !target.isConnected) return { state: "error:notconnected", nonEmpty: false };
         const tag = target.nodeName.toLowerCase();
         if (tag === "input") {
@@ -686,7 +686,7 @@ async fn inspect_human_fill(page: &TabPage, element: &Element, text: &str) -> Op
         return null;
     }"#;
     let args = [browse_core::Arg::Ref(element.handle.clone()), browse_core::Arg::Json(json!(text))];
-    let info = page.call_helpers_fn(&element.frame, DECLARATION, &args, false, true).await.ok()?;
+    let info = page.call_helpers_fn(&element.frame, DECLARATION, &args, false, false).await.ok()?;
     let state = info.get("state")?.as_str()?.to_string();
     let non_empty = info.get("nonEmpty").and_then(Value::as_bool).unwrap_or(false);
     Some((state, non_empty))
@@ -695,7 +695,7 @@ async fn inspect_human_fill(page: &TabPage, element: &Element, text: &str) -> Op
 /// Whether a focused editable field's selection covers its full value after `ControlOrMeta+a`.
 async fn is_all_selected(page: &TabPage, element: &Element) -> bool {
     const DECLARATION: &str = r#"function (element) {
-        const target = this.inj.retarget(element, "follow-label");
+        const target = this.retarget(element, "follow-label");
         if (!target || !target.isConnected) return false;
         if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
             try {
@@ -726,7 +726,7 @@ async fn is_all_selected(page: &TabPage, element: &Element) -> bool {
         return false;
     }"#;
     let args = [browse_core::Arg::Ref(element.handle.clone())];
-    page.call_helpers_fn(&element.frame, DECLARATION, &args, false, true)
+    page.call_helpers_fn(&element.frame, DECLARATION, &args, false, false)
         .await
         .ok()
         .and_then(|value| value.as_bool())
@@ -818,7 +818,7 @@ pub async fn wait_editable(page: &Arc<TabPage>, resolved: &Resolved, deadline: I
     }
     let timeout = deadline.saturating_duration_since(Instant::now());
     loop {
-        let state = page.call_element(&resolved.element, "checkStates", vec![v(["visible", "enabled", "editable"])], true).await?;
+        let state = page.call_element(&resolved.element, "checkStates", vec![v(["visible", "enabled", "editable"])], false).await?;
         match state.as_str().unwrap_or("ok") {
             "ok" => return Ok(()),
             "notconnected" => return Err(target::miss(format!("{} was removed from the page; take a new snapshot", resolved.label))),

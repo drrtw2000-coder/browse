@@ -754,7 +754,7 @@ async fn element_state(page: &Arc<TabPage>, tab_state: &PageTab, spec: &Spec, st
     if state == "detached" {
         return Ok(false);
     }
-    let visible = page.call_element(&resolved.element, "checkStates", vec![v(["visible"])], true).await?.as_str() == Some("ok");
+    let visible = page.call_element(&resolved.element, "checkStates", vec![v(["visible"])], false).await?.as_str() == Some("ok");
     Ok(if state == "hidden" { !visible } else { visible })
 }
 
