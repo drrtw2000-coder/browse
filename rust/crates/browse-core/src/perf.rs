@@ -49,6 +49,7 @@ counter!(HOST_SLEEP_MS, host_sleep_ms);
 counter!(CHALLENGE_SLEEPS, challenge_sleeps);
 counter!(POPUP_SLEEPS, popup_sleeps);
 counter!(SETTLE_ATTEMPTS, settle_attempts);
+counter!(SCREENSHOT_INLINE_SAVES, screenshot_inline_saves);
 
 fn inc(counter: &AtomicU64) {
     if enabled() {
@@ -153,6 +154,11 @@ pub fn inc_settle_attempt() {
     inc(&SETTLE_ATTEMPTS);
 }
 
+/// A screenshot that exceeded the inline byte limit and was diverted to a saved file instead.
+pub fn inc_screenshot_inline_save() {
+    inc(&SCREENSHOT_INLINE_SAVES);
+}
+
 /// Cumulative counter values for this process.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -179,6 +185,7 @@ pub struct Snapshot {
     pub challenge_sleeps: u64,
     pub popup_sleeps: u64,
     pub settle_attempts: u64,
+    pub screenshot_inline_saves: u64,
 }
 
 pub fn snapshot() -> Snapshot {
@@ -206,6 +213,7 @@ pub fn snapshot() -> Snapshot {
         challenge_sleeps: challenge_sleeps(),
         popup_sleeps: popup_sleeps(),
         settle_attempts: settle_attempts(),
+        screenshot_inline_saves: screenshot_inline_saves(),
     }
 }
 
@@ -236,6 +244,7 @@ impl Snapshot {
             challenge_sleeps: self.challenge_sleeps.saturating_sub(earlier.challenge_sleeps),
             popup_sleeps: self.popup_sleeps.saturating_sub(earlier.popup_sleeps),
             settle_attempts: self.settle_attempts.saturating_sub(earlier.settle_attempts),
+            screenshot_inline_saves: self.screenshot_inline_saves.saturating_sub(earlier.screenshot_inline_saves),
         }
     }
 
@@ -247,7 +256,7 @@ impl Snapshot {
                 "\"wait_calls\":{},\"wait_immediate\":{},\"wait_event_wakes\":{},\"wait_poll_wakes\":{},\"wait_timeouts\":{},",
                 "\"ws_out_frames\":{},\"ws_out_bytes\":{},\"ws_in_frames\":{},\"ws_in_bytes\":{},\"ws_out_full\":{},",
                 "\"proxy_ensure_calls\":{},\"proxy_probes\":{},\"proxy_token_loads\":{},\"proxy_tcp_connects\":{},",
-                "\"host_sleeps\":{},\"host_sleep_ms\":{},\"challenge_sleeps\":{},\"popup_sleeps\":{},\"settle_attempts\":{}}}"
+                "\"host_sleeps\":{},\"host_sleep_ms\":{},\"challenge_sleeps\":{},\"popup_sleeps\":{},\"settle_attempts\":{},\"screenshot_inline_saves\":{}}}"
             ),
             self.page_evals,
             self.page_eval_retries,
@@ -272,6 +281,7 @@ impl Snapshot {
             self.challenge_sleeps,
             self.popup_sleeps,
             self.settle_attempts,
+            self.screenshot_inline_saves,
         )
     }
 }
@@ -291,9 +301,10 @@ mod tests {
 
     #[test]
     fn to_json_is_flat_numbers() {
-        let snap = Snapshot { page_evals: 7, ..Snapshot::default() };
+        let snap = Snapshot { page_evals: 7, screenshot_inline_saves: 2, ..Snapshot::default() };
         let json = snap.to_json();
         assert!(json.starts_with("{\"page_evals\":7,"), "{json}");
-        assert!(json.ends_with("\"settle_attempts\":0}"));
+        assert!(json.ends_with("\"screenshot_inline_saves\":2}"), "{json}");
+        assert!(json.contains("\"settle_attempts\":0"), "{json}");
     }
 }

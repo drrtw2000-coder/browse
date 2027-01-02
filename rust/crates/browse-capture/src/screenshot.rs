@@ -44,6 +44,26 @@ struct Shot {
 const MAX_INLINE_SIDE: f64 = 8_000.0;
 /// Longest side of a saved image; Chrome can't capture larger surfaces.
 const MAX_SAVED_SIDE: f64 = 16_384.0;
+/// Largest image returned inline, in encoded bytes. Inline images travel base64 (+1/3) inside the tool
+/// result, so past this they are saved into the file roots and returned by path instead (see the
+/// screenshot tool); 4 MiB keeps virtually every viewport PNG/JPEG inline.
+const MAX_INLINE_BYTES: usize = 4 * 1024 * 1024;
+
+fn over_inline_limit(bytes: usize) -> bool {
+    bytes > MAX_INLINE_BYTES
+}
+
+/// Where an over-limit inline image is saved when the caller gave no `path`: a fresh name under
+/// `screenshots/` in the first file root (or its private files folder), never clobbering an earlier save.
+fn auto_save_name(format: Format) -> String {
+    format!(
+        "screenshots/screenshot-{}-{}-{}.{}",
+        browse_core::time::now_ms(),
+        std::process::id(),
+        browse_core::rand::random_hex(6),
+        format.name()
+    )
+}
 
 
 fn region(args: &Value) -> anyhow::Result<Region> {
@@ -234,7 +254,7 @@ impl Tool for ScreenshotTool {
                 (clip, viewport CSS pixels). By default image pixels are CSS pixels, so a point (x, y) in \
                 a viewport screenshot is the same (x, y) mouse tools use. Returns the image, or saves it to path and \
                 returns {path, width, height} (actual image pixels). Inline images are scaled down to at most 8000 px \
-                per side, saved ones to 16384 px (a note says so). fullPage on a page taller or wider than the \
+                per side, saved ones to 16384 px (a note says so); an inline image over 4 MiB is saved into the file roots and returned by path instead. fullPage on a page taller or wider than the \
                 viewport, and clips reaching outside it, make Chrome briefly resize the page (pages see resize \
                 events); elements are scrolled into view instead when they fit. labels: true numbers the visible interactive elements on the image \
                 (drawn on the PNG, nothing is added to the page) and returns [{label, role, text, context, selector, \
@@ -289,7 +309,7 @@ impl Tool for ScreenshotTool {
                 if with_labels && (format != Format::Png || !matches!(region, Region::Viewport)) {
                     bail_user!("labels work on viewport PNG screenshots only");
                 }
-                let path = match arg_str(&args, "path")?.map(str::to_string) {
+                let mut path = match arg_str(&args, "path")?.map(str::to_string) {
                     Some(raw) => {
                         let roots = ctx.file_roots.clone();
                         Some(
@@ -323,6 +343,36 @@ impl Tool for ScreenshotTool {
                     .await
                     .map_err(|e| anyhow::anyhow!("screenshot labeling failed: {e}"))??;
                 }
+                // An inline image over the byte limit is saved into the file roots instead of bloating the
+                // tool result; the summary then has the usual saved shape (path + bytes). With no file
+                // roots configured there is nowhere to save, so the image stays inline, with a note.
+                let mut inline_save_note: Option<String> = None;
+                if path.is_none() && over_inline_limit(shot.bytes.len()) {
+                    let raw = auto_save_name(shot.format);
+                    let roots = ctx.file_roots.clone();
+                    let resolved = tokio::task::spawn_blocking(move || files::output_path(&roots, &raw, "screenshot path"))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("screenshot path check failed: {e}"))
+                        .and_then(|resolved| resolved);
+                    match resolved {
+                        Ok(resolved) => {
+                            browse_core::perf::inc_screenshot_inline_save();
+                            inline_save_note = Some(format!(
+                                "the image is {} bytes, over the {} MiB inline limit, so it was saved to a file instead of returned inline (pass path to choose where, or format jpeg/webp or a clip to keep it inline)",
+                                shot.bytes.len(),
+                                MAX_INLINE_BYTES / (1024 * 1024)
+                            ));
+                            path = Some(resolved);
+                        }
+                        Err(error) => {
+                            inline_save_note = Some(format!(
+                                "the image is {} bytes, over the {} MiB inline limit, but it could not be saved instead of returned inline ({error})",
+                                shot.bytes.len(),
+                                MAX_INLINE_BYTES / (1024 * 1024)
+                            ));
+                        }
+                    }
+                }
                 let mut summary = json!({
                     "width": shot.width,
                     "height": shot.height,
@@ -334,6 +384,9 @@ impl Tool for ScreenshotTool {
                 let mut notes: Vec<String> = shot.note.take().into_iter().collect();
                 if quality.is_some() && format == Format::Png {
                     notes.push("quality applies to jpeg and webp only; it was ignored for png".into());
+                }
+                if let Some(note) = inline_save_note {
+                    notes.push(note);
                 }
                 if !notes.is_empty() {
                     summary["note"] = json!(notes.join("; "));
@@ -482,11 +535,23 @@ impl Tool for ScreenshotDiffTool {
                             result["note"] = json!("the diff image is larger than 8000 px per side; pass diffPath to save it");
                             crate::json_output(&result)
                         }
-                        None if diff.changed_pixels > 0 => Ok(ToolOutput {
-                            content: vec![Content::Text { text: serde_json::to_string(&result)? }, image_content(&encode_png(&diff.image)?, "image/png")],
-                            is_error: false,
-                            structured_content: None,
-                        }),
+                        None if diff.changed_pixels > 0 => {
+                            let bytes = encode_png(&diff.image)?;
+                            if over_inline_limit(bytes.len()) {
+                                result["note"] = json!(format!(
+                                    "the diff image is {} bytes, over the {} MiB inline limit; pass diffPath to save it",
+                                    bytes.len(),
+                                    MAX_INLINE_BYTES / (1024 * 1024)
+                                ));
+                                crate::json_output(&result)
+                            } else {
+                                Ok(ToolOutput {
+                                    content: vec![Content::Text { text: serde_json::to_string(&result)? }, image_content(&bytes, "image/png")],
+                                    is_error: false,
+                                    structured_content: None,
+                                })
+                            }
+                        }
                         None => crate::json_output(&result),
                     }
                 })
@@ -563,6 +628,22 @@ mod tests {
         let params = calls.last().expect("a capture").0.clone();
         let clip = clip_of(&params);
         (params, clip)
+    }
+
+    #[test]
+    fn inline_limit_is_a_byte_threshold() {
+        assert!(!over_inline_limit(0));
+        assert!(!over_inline_limit(MAX_INLINE_BYTES));
+        assert!(over_inline_limit(MAX_INLINE_BYTES + 1));
+    }
+
+    #[test]
+    fn auto_save_names_land_in_the_screenshots_folder() {
+        let png = auto_save_name(Format::Png);
+        assert!(png.starts_with("screenshots/screenshot-"), "{png}");
+        assert!(png.ends_with(".png"), "{png}");
+        assert!(auto_save_name(Format::Jpeg).ends_with(".jpeg"));
+        assert_ne!(auto_save_name(Format::Png), auto_save_name(Format::Png));
     }
 
     #[test]
