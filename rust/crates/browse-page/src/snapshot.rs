@@ -15,6 +15,16 @@ use crate::settle;
 use crate::state::{AriaRefs, Baseline, PageTab, RefTarget};
 use crate::target;
 
+mod diff;
+mod modes;
+
+pub(crate) use diff::diff_lines;
+#[cfg(test)]
+use diff::{DiffOp, diff_entries, format_diff_line};
+
+use modes::{outline_filter, region_select, result_meta, text_snapshot};
+pub use modes::{Mode, Outcome};
+
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const RETRY_DELAY: Duration = Duration::from_millis(25);
 /// Time reserved inside the snapshot deadline for re-capturing after a `needs_settle` wait.
@@ -98,7 +108,8 @@ pub struct Options {
     pub timeout_ms: u64,
     pub frames: bool,
     pub aria: bool,
-    /// A read for a tool result's `page` (Labs `pageInResults`), not a snapshot call. See [PageRead].
+    pub mode: Mode,
+    /// A read for a tool result's `page`, not a snapshot call. See [PageRead].
     pub page: PageRead,
 }
 
@@ -116,6 +127,7 @@ pub enum PageRead {
 impl Options {
     pub fn from_args(args: &Value) -> Options {
         let int = |key: &str| args.get(key).and_then(Value::as_f64).map(|n| n.floor() as i64);
+        let mode = Mode::from_name(args.get("mode").and_then(Value::as_str));
         Options {
             within: args.get("within").and_then(Value::as_str).map(str::to_string),
             interactive: args.get("interactive").and_then(Value::as_bool).unwrap_or(false),
@@ -128,7 +140,8 @@ impl Options {
             max_items: int("maxItems").unwrap_or(80).clamp(1, 200),
             timeout_ms: args.get("timeout").and_then(Value::as_u64).unwrap_or(DEFAULT_TIMEOUT_MS).max(100),
             frames: args.get("frames").and_then(Value::as_bool).unwrap_or(true),
-            aria: args.get("mode").and_then(Value::as_str) == Some("aria"),
+            aria: mode == Mode::Aria,
+            mode,
             page: PageRead::Off,
         }
     }
@@ -279,108 +292,6 @@ pub fn format_line(entry: &RenderedEntry, id: Option<&str>) -> String {
     if suffix.is_empty() { entry.prefix.clone() } else { format!("{} [{}]", entry.prefix, suffix) }
 }
 
-pub fn format_diff_line(marker: char, entry: &RenderedEntry, id: Option<&str>) -> String {
-    let line = format_line(entry, id);
-    let indent_len = line.len() - line.trim_start().len();
-    let (indent, rest) = line.split_at(indent_len);
-    match rest.strip_prefix("- ") {
-        Some(body) => format!("{marker} {indent}{body}"),
-        None => format!("{marker} {line}"),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum DiffOp {
-    Unchanged(RenderedEntry),
-    Removed(RenderedEntry),
-    Added(RenderedEntry),
-}
-
-pub fn diff_entries(previous: &[RenderedEntry], current: &[RenderedEntry]) -> Vec<DiffOp> {
-    let prev: Vec<String> = previous.iter().map(|e| format_line(e, None)).collect();
-    let curr: Vec<String> = current.iter().map(|e| format_line(e, None)).collect();
-    let (n, m) = (prev.len(), curr.len());
-    let mut lengths = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lengths[i][j] = if prev[i] == curr[j] { lengths[i + 1][j + 1] + 1 } else { lengths[i + 1][j].max(lengths[i][j + 1]) };
-        }
-    }
-    let mut ops = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n || j < m {
-        if i < n && j < m && prev[i] == curr[j] {
-            ops.push(DiffOp::Unchanged(current[j].clone()));
-            i += 1;
-            j += 1;
-        } else if i < n && (j >= m || lengths[i + 1][j] >= lengths[i][j + 1]) {
-            ops.push(DiffOp::Removed(previous[i].clone()));
-            i += 1;
-        } else {
-            ops.push(DiffOp::Added(current[j].clone()));
-            j += 1;
-        }
-    }
-    ops
-}
-
-/// The changed lines of a diff, and how many entries were added, removed and unchanged. A changed table row is
-/// preceded by its table's header row, unmarked, when the header itself didn't change, so its values keep their
-/// column names.
-pub(crate) fn diff_lines(previous: &[RenderedEntry], current: &[RenderedEntry]) -> (Vec<String>, usize, usize, usize) {
-    let ops = diff_entries(previous, current);
-    let prefixes = |entries: &[RenderedEntry]| entries.iter().map(|e| e.prefix.clone()).collect::<Vec<_>>();
-    let (prev, curr) = (prefixes(previous), prefixes(current));
-    let (mut changed_prev, mut changed_curr) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-    let (mut i, mut j) = (0, 0);
-    for op in &ops {
-        match op {
-            DiffOp::Unchanged(_) => (i, j) = (i + 1, j + 1),
-            DiffOp::Removed(_) => {
-                changed_prev.insert(i);
-                i += 1;
-            }
-            DiffOp::Added(_) => {
-                changed_curr.insert(j);
-                j += 1;
-            }
-        }
-    }
-    let mut lines = Vec::new();
-    let mut headers = std::collections::HashSet::new();
-    let (mut added, mut removed, mut unchanged) = (0, 0, 0);
-    let (mut i, mut j) = (0, 0);
-    for op in ops {
-        let header = match &op {
-            DiffOp::Removed(_) => table_header(&prev, i).filter(|h| !changed_prev.contains(h)).map(|h| &previous[h]),
-            DiffOp::Added(_) => table_header(&curr, j).filter(|h| !changed_curr.contains(h)).map(|h| &current[h]),
-            DiffOp::Unchanged(_) => None,
-        };
-        if let Some(header) = header
-            && headers.insert(header.prefix.clone())
-        {
-            lines.push(format_diff_line(' ', header, None));
-        }
-        match op {
-            DiffOp::Unchanged(_) => {
-                unchanged += 1;
-                (i, j) = (i + 1, j + 1);
-            }
-            DiffOp::Removed(entry) => {
-                removed += 1;
-                i += 1;
-                lines.push(format_diff_line('-', &entry, None));
-            }
-            DiffOp::Added(entry) => {
-                added += 1;
-                j += 1;
-                lines.push(format_diff_line('+', &entry, entry.ref_id.as_deref()));
-            }
-        }
-    }
-    (lines, added, removed, unchanged)
-}
-
 enum Query {
     Text(String),
     Regex(regex_lite::Regex, String),
@@ -455,23 +366,6 @@ fn find_some_lines(lines: &[String], query: &str, context: Option<i64>, max_matc
         previous = Some(index);
     }
     Ok((output.join("\n"), included))
-}
-
-/// For a table row line, the line of its table's first row: the header row, whose cells name the row's values.
-fn table_header(lines: &[String], index: usize) -> Option<usize> {
-    let indent = |line: &str| line.len() - line.trim_start().len();
-    let line = &lines[index];
-    if !line.trim_start().starts_with("- row \"") {
-        return None;
-    }
-    let depth = indent(line);
-    let table = (0..index).rev().find(|&i| indent(&lines[i]) < depth)?;
-    let table_line = lines[table].trim_start();
-    if table_line != "- table" && !table_line.starts_with("- table ") {
-        return None;
-    }
-    let first = table + 1;
-    (first < index && indent(&lines[first]) == depth && lines[first].trim_start().starts_with("- row \"")).then_some(first)
 }
 
 struct FrameNode {
@@ -834,6 +728,14 @@ async fn capture_main(
 
 /// The compact snapshot; registers refs in the tab's state.
 pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options) -> Result<String> {
+    Ok(snapshot_outcome(page, tab_state, options).await?.text)
+}
+
+/// `snapshot` plus the additive result metadata of Phase 4 for the tool layer.
+pub async fn snapshot_outcome(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options) -> Result<Outcome> {
+    if options.mode == Mode::Text {
+        return text_snapshot(page, options).await;
+    }
     // Phase 1c: reserve this snapshot's commit epoch before capturing (see RefRegistry::reserve_epoch).
     let epoch = tab_state.refs.lock().unwrap().reserve_epoch();
     if options.aria {
@@ -858,19 +760,23 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         Some((selector, role, name)) => (Some(selector.clone()), role.clone(), name.clone()),
         None => (None, None, None),
     };
+    // Region selects its lines from the whole candidate pool, so it captures the way find does.
+    let find_all = find.is_some() || options.mode == Mode::Region;
     let settings = Settings {
-        compact: options.compact,
-        // find greps the rendered lines, so navigation has to be expanded for controls inside it to match.
-        expand_navigation: options.find.is_some(),
+        // `full` is the legacy uncollapsed capture, whatever the compact flag says.
+        compact: options.compact && options.mode != Mode::Full,
+        // find greps the rendered lines, so navigation has to be expanded for controls inside it to match;
+        // region keeps those controls too, so its interactive-first selection can see them.
+        expand_navigation: find_all,
         depth: options.depth,
         interactive: options.interactive,
-        max_candidates: if find.is_some() { MAX_FIND_CANDIDATES } else { (max_items * 20).max(1_000) },
+        max_candidates: if find_all { MAX_FIND_CANDIDATES } else { (max_items * 20).max(1_000) },
         max_items,
         root_selector,
         root_role,
         root_name,
         report_root_fallback: scope.report_fallback,
-        find_all: find.is_some(),
+        find_all,
         // The document asked for, a `within` frame included, keeps its notes.
         discard_notes: false,
     };
@@ -880,6 +786,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         "interactive": settings.interactive,
         "frames": options.frames,
         "maxItems": settings.max_items,
+        "mode": options.mode.as_str(),
         "scope": scope.signature,
     })
     .to_string();
@@ -917,7 +824,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
 
     let main = render_capture(&capture);
     // A find snapshot caps the matches it shows, not the lines it looks through: iframes get every line too.
-    let line_budget = if find.is_some() { i64::MAX } else { (max_items - main.entries.len() as i64).max(0) };
+    let line_budget = if find.is_some() || options.mode == Mode::Region { i64::MAX } else { (max_items - main.entries.len() as i64).max(0) };
     let mut budget = Budget { frames: MAX_FRAMES, items: line_budget, skipped_budget: 0, skipped_deadline: 0, skipped_items: 0 };
     let frame_nodes = if options.frames && capture.entries.iter().any(|e| e.iframe) {
         capture_frames(page, &scope.frame, &capture.entries, &settings, deadline, &mut budget, 1).await
@@ -930,7 +837,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         && matches!(tokio::time::timeout(Duration::from_secs(1), page.call_value(&main_frame, "frameInfo", vec![], false)).await, Ok(Ok(info)) if info["contentType"] == "application/pdf");
     let page_read = options.page != PageRead::Off;
     // The registry lock never lives across an await.
-    let (rendered, lines, found, compatible_previous, use_diff, remember, merge) = {
+    let (rendered, lines, found, compatible_previous, use_diff, remember, merge, meta) = {
         let mut refs_guard = tab_state.refs.lock().unwrap();
         let refs = &mut *refs_guard;
         let mut entries: Vec<RenderedEntry> = Vec::new();
@@ -1019,6 +926,31 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             entries.push(RenderedEntry { prefix: frame_skip_note(omitted, "maxItems reached"), ..Default::default() });
         }
 
+        // Phase 4 views over the merged lines. Find already picked its lines, so neither filters a find
+        // snapshot. The main document's own JS truncation count is not exposed by the capture, so the
+        // omitted counts cover frames and these filters only: a lower bound, stated as such in `meta`.
+        let mut omitted_items = omitted + budget.skipped_items + budget.skipped_budget + budget.skipped_deadline;
+        let mut omitted_chars = 0usize;
+        let mut mode_reason: Option<&'static str> = None;
+        if find.is_none() && options.mode == Mode::Outline {
+            let (kept, dropped, dropped_chars) = outline_filter(entries);
+            entries = kept;
+            omitted_items += dropped;
+            omitted_chars += dropped_chars;
+            if dropped > 0 {
+                mode_reason = Some("mode");
+            }
+        }
+        if find.is_none() && options.mode == Mode::Region {
+            let (kept, dropped, dropped_chars) = region_select(entries, max_items);
+            entries = kept;
+            omitted_items += dropped;
+            omitted_chars += dropped_chars;
+            if dropped > 0 {
+                mode_reason = Some("mode");
+            }
+        }
+
         if page_read {
             for entry in &mut entries {
                 entry.details = entry.details.take().map(|d| crate::outline::without_values(&d)).filter(|d| !d.is_empty());
@@ -1082,7 +1014,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         let mut remember: HashMap<String, Vec<Value>> = HashMap::new();
         // A find or within snapshot shows part of the page: refs from an earlier snapshot of the same document stay
         // usable, and stay bound to the elements they meant (the page merges this snapshot's refs into those it remembers).
-        let partial = find.is_some() || scope.signature["kind"] != "page" || page_read;
+        let partial = find.is_some() || scope.signature["kind"] != "page" || page_read || matches!(options.mode, Mode::Outline | Mode::Region);
         let merge = partial && refs.tab == Some(page.tab()) && refs.document == Some(document);
         // Phase 1c: a stale capture (a newer snapshot committed while this one captured) still renders for its
         // caller, but must not regress the registry, baselines or known refs a newer snapshot applied.
@@ -1133,7 +1065,9 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         } else {
             if fresh {
                 refs.aria = None;
-                if !settings.expand_navigation {
+                // Outline and region are views, not the page: they never become the diff/delta baseline
+                // (region already arrives with expand_navigation set, like find).
+                if !settings.expand_navigation && !matches!(options.mode, Mode::Outline | Mode::Region) {
                     refs.baseline = Some(latest);
                     refs.page_last = None;
                 }
@@ -1143,7 +1077,18 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         if fresh {
             let _ = refs.commit_epoch(epoch);
         }
-        (rendered, lines, found, compatible_previous, use_diff, remember, merge)
+        let reason = if capture.truncated || omitted > 0 || budget.skipped_items > 0 {
+            Some("maxItems")
+        } else if budget.skipped_budget > 0 {
+            Some("frameLimit")
+        } else if budget.skipped_deadline > 0 {
+            Some("deadline")
+        } else {
+            mode_reason
+        };
+        let refs_count = rendered.iter().filter(|entry| entry.ref_id.is_some()).count();
+        let meta = result_meta(Some(epoch), options.mode, rendered.len(), refs_count, omitted_items, omitted_chars, reason);
+        (rendered, lines, found, compatible_previous, use_diff, remember, merge, meta)
     };
     // Phase 1c: capture above is pure; this epoch commit is the only ref-registry write, after rendering.
     // A failure used to be silently ignored; it now surfaces as a note so stale refs are not trusted quietly.
@@ -1160,7 +1105,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
     }
 
     if page_read {
-        return Ok(crate::outline::render(&capture.notes, &lines, compatible_previous.map(|p| p.entries), &rendered));
+        return Ok(Outcome { text: crate::outline::render(&capture.notes, &lines, compatible_previous.map(|p| p.entries), &rendered), meta: None });
     }
     if !use_diff {
         let mut notes = capture.notes.clone();
@@ -1179,7 +1124,8 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             Some(found) => found,
             None => lines.join("\n"),
         };
-        return Ok(if notes.is_empty() { found } else { format!("{}\n{}", notes.join("\n"), found) });
+        let text = if notes.is_empty() { found } else { format!("{}\n{}", notes.join("\n"), found) };
+        return Ok(Outcome { text, meta: Some(meta) });
     }
     let previous_entries = compatible_previous.map(|p| p.entries).unwrap_or_default();
     let mut lines: Vec<String> = capture.notes.clone();
@@ -1187,12 +1133,12 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
     lines.extend(changes);
     let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
     lines.push(format!("{added} {}, {removed} {}, {unchanged} unchanged", plural(added, "addition", "additions"), plural(removed, "removal", "removals")));
-    Ok(lines.join("\n"))
+    Ok(Outcome { text: lines.join("\n"), meta: Some(meta) })
 }
 
 /// Playwright's AI-mode aria snapshot with refs, iframe documents merged under their iframe nodes. Refs are shown
 /// as `a<n>` (`f<frame>a<n>` inside iframes) so they never collide with compact snapshot refs.
-async fn aria_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options, epoch: u64) -> Result<String> {
+async fn aria_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Options, epoch: u64) -> Result<Outcome> {
     page.ensure_no_dialog().await?;
     if options.diff || options.delta {
         bail!("diff and delta work with the compact snapshot only; leave mode unset");
@@ -1258,16 +1204,20 @@ async fn aria_snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Optio
         Some(query) => find_lines(&lines, query, options.context)?,
         None => rewritten,
     };
-    Ok(cap_aria(text))
+    let (text, omitted_items, omitted_chars) = cap_aria(text);
+    let items = text.lines().count();
+    let refs_count = aria_ref_ids(&text).len();
+    let reason = (omitted_items > 0).then_some("ariaChars");
+    Ok(Outcome { text, meta: Some(result_meta(Some(epoch), Mode::Aria, items, refs_count, omitted_items, omitted_chars, reason)) })
 }
 
 /// The most characters an aria snapshot returns.
 const MAX_ARIA_CHARS: usize = 100_000;
 
-fn cap_aria(text: String) -> String {
+fn cap_aria(text: String) -> (String, usize, usize) {
     let total = text.chars().count();
     if total <= MAX_ARIA_CHARS {
-        return text;
+        return (text, 0, 0);
     }
     // Phase 4a: structural truncation replaces the blind tail cut. Lines are dropped lowest-priority
     // first (text/generic before landmarks/headings before interactive controls; deeper lines before
@@ -1302,7 +1252,9 @@ fn cap_aria(text: String) -> String {
         kept -= lines[i].chars().count() as i64 + 1;
     }
     let cut: Vec<&str> = lines.iter().enumerate().filter(|(i, _)| !dropped[*i]).map(|(_, line)| *line).collect();
-    format!("{}{note}", cut.join("\n"))
+    let omitted_items = dropped.iter().filter(|dropped| **dropped).count();
+    let omitted_chars: usize = lines.iter().enumerate().filter(|(i, _)| dropped[*i]).map(|(_, line)| line.chars().count() + 1).sum();
+    (format!("{}{note}", cut.join("\n")), omitted_items, omitted_chars)
 }
 
 #[derive(Default)]
@@ -1662,10 +1614,56 @@ mod tests {
         assert_eq!(aria_ref_ids(&rewrite_aria_refs(&labelled)), ["a5", "f1a2", "a7"].iter().map(|s| s.to_string()).collect());
     }
 
+    fn rendered(prefix: &str, role: &str, selector: Option<&str>) -> RenderedEntry {
+        RenderedEntry { prefix: prefix.into(), role: Some(role.into()), selector: selector.map(str::to_string), ..Default::default() }
+    }
+
+    #[test]
+    fn mode_names_round_trip() {
+        for mode in [Mode::Compact, Mode::Aria, Mode::Outline, Mode::Region, Mode::Full, Mode::Text] {
+            assert_eq!(Mode::from_name(Some(mode.as_str())), mode, "{}", mode.as_str());
+        }
+        assert_eq!(Mode::from_name(None), Mode::Compact);
+        assert_eq!(Mode::from_name(Some("bogus")), Mode::Compact);
+    }
+
+    #[test]
+    fn outline_keeps_headings_links_and_landmarks() {
+        let entries = vec![
+            rendered("- main", "main", None),
+            rendered("  - heading \"Hi\"", "heading", None),
+            rendered("  - paragraph \"body\"", "paragraph", None),
+            rendered("  - link \"Docs\"", "link", Some("#docs")),
+            RenderedEntry { prefix: "- ... a note".into(), ..Default::default() },
+        ];
+        let (out, omitted_items, omitted_chars) = outline_filter(entries);
+        assert_eq!(omitted_items, 2);
+        assert!(omitted_chars > 0);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].prefix, "- main");
+        assert_eq!(out[1].prefix, "  - heading \"Hi\"");
+        assert_eq!(out[2].prefix, "  - link \"Docs\"");
+        assert_eq!(out[3].prefix, "- ... outline counts: 1 heading, 1 link, 1 landmark (2 lines omitted)");
+    }
+
+    #[test]
+    fn region_select_prefers_interactive_entries() {
+        let entries = vec![
+            rendered("- paragraph \"one\"", "paragraph", None),
+            rendered("- paragraph \"two\"", "paragraph", None),
+            rendered("- button \"Go\"", "button", Some("#go")),
+        ];
+        let (out, omitted_items, _) = region_select(entries, 1);
+        assert_eq!(omitted_items, 2);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].prefix.contains("button"), "{}", out[0].prefix);
+    }
+
     #[test]
     fn aria_output_is_capped() {
         let long = "- text: x\n".repeat(20_000);
-        let capped = cap_aria(long);
+        let (capped, omitted_items, omitted_chars) = cap_aria(long);
+        assert!(omitted_items > 0 && omitted_chars > 0, "the cap reports what it dropped");
         assert!(capped.chars().count() < MAX_ARIA_CHARS + 200);
         assert!(capped.ends_with("or use the compact snapshot"));
     }
@@ -1675,7 +1673,7 @@ mod tests {
         // Fill past the cap with text lines after interactive ones: the controls must survive.
         let mut text = String::from("- button \"Save\"\n- link \"Help\"\n");
         text.push_str(&"- text: filler\n".repeat(20_000));
-        let capped = cap_aria(text);
+        let (capped, _, _) = cap_aria(text);
         assert!(capped.chars().count() <= MAX_ARIA_CHARS + 200, "cap holds: {}", capped.chars().count());
         assert!(capped.contains("button \"Save\""), "interactive lines survive truncation");
         assert!(capped.contains("link \"Help\""), "interactive lines survive truncation");

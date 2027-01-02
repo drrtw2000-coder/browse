@@ -443,6 +443,46 @@
     captureWithin(element, settings) {
       return withEpoch(domEpoch(), capture(element, settings))
     },
+    // Text mode: the main content's visible plain text, block by block (headings, paragraphs, list items,
+    // table cells, quotes, pre). Compact snapshots discard this text with a note; this is the read that
+    // keeps it. Returns { text, blocks, chars, iframes, truncated }; chars is the full length before the cap.
+    captureText() {
+      const norm = (value) => value.replace(/\s+/g, " ").trim()
+      const root = document.querySelector("main") ?? document.querySelector("article") ?? document.body
+      const iframes = document.querySelectorAll("iframe").length
+      if (!root) return { text: "", blocks: 0, chars: 0, iframes, truncated: false }
+      const blockTags = new Set(["P", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "BLOCKQUOTE", "PRE", "TD", "TH"])
+      const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "SELECT", "TEXTAREA"])
+      // Site chrome only when the whole body is the root; inside <main> a header or footer is content.
+      const chromeTags = new Set(["NAV", "HEADER", "FOOTER", "ASIDE"])
+      const fromBody = root === document.body
+      const hasOwnText = (element) => Array.from(element.childNodes).some((node) => node.nodeType === Node.TEXT_NODE && norm(node.textContent ?? ""))
+      const blocks = []
+      const walk = (element, depth) => {
+        if (depth > 200) return
+        for (const child of element.children) {
+          if (skipTags.has(child.tagName) || hiddenFromAria(child)) continue
+          if (fromBody && chromeTags.has(child.tagName)) continue
+          const isBlock = blockTags.has(child.tagName) || (["DIV", "SECTION", "ARTICLE", "SPAN"].includes(child.tagName) && hasOwnText(child))
+          if (isBlock) {
+            const text = child.tagName === "PRE" ? (child.textContent ?? "").trim() : norm(child.innerText ?? child.textContent ?? "")
+            if (text) {
+              blocks.push(text)
+              continue
+            }
+          }
+          walk(child, depth + 1)
+        }
+      }
+      walk(root, 0)
+      if (blocks.length === 0) {
+        const text = norm(root.innerText ?? "")
+        if (text) blocks.push(text)
+      }
+      const full = blocks.join("\n\n")
+      const cap = 100_000
+      return { text: full.slice(0, cap), blocks: blocks.length, chars: full.length, iframes, truncated: full.length > cap }
+    },
     // A within root given as a snapshot ref, resolved as actions resolve it (selector chains through shadow roots
     // included). { refStatus } when it doesn't resolve to one element.
     captureRef(id, role, name, selector, settings) {

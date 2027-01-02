@@ -444,10 +444,16 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<Map<String, Value>> {
 async fn snapshot_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let c = open(&ctx, &args).await?;
     let options = snapshot::Options::from_args(&args);
-    let output = snapshot::snapshot(&c.page, &c.tab_state, &options).await;
+    let output = snapshot::snapshot_outcome(&c.page, &c.tab_state, &options).await;
     c.page.release().await;
-    let text = output?;
-    Ok(ToolOutput::text(if text.is_empty() { "(the page has nothing to show)".to_string() } else { text }))
+    let outcome = output?;
+    let text = if outcome.text.is_empty() { "(the page has nothing to show)".to_string() } else { outcome.text };
+    let mut result = ToolOutput::text(text);
+    // Phase 4: additive snapshotId/epoch/counts/truncation metadata alongside the text.
+    if let Some(meta) = outcome.meta {
+        result.structured_content = Some(meta);
+    }
+    Ok(result)
 }
 
 // click / hover
